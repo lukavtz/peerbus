@@ -4,9 +4,13 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DEDUP_MAX, DEDUP_TTL_MS } from "../protocol/limits.ts";
 
+export type DurableWriter = (path: string, data: string) => Promise<void>;
+
 export interface DedupLimits {
   readonly max?: number;
   readonly ttlMs?: number;
+  /** Test seam: replaces the fsync-ing append. */
+  readonly write?: DurableWriter;
 }
 
 /** Creates the file when missing so that reads never race a first append. */
@@ -46,28 +50,13 @@ export function parseRecord(line: string): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
-interface SeenRecord {
-  id: string;
-  receivedAt: number;
-}
-
-function parseSeen(line: string): SeenRecord | undefined {
-  const record = parseRecord(line);
-  if (record === undefined) return undefined;
-  const id = record["id"];
-  const receivedAt = record["receivedAt"];
-  if (typeof id !== "string" || typeof receivedAt !== "number" || !Number.isFinite(receivedAt)) {
-    return undefined;
-  }
-  return { id, receivedAt };
-}
-
-/** Durable replay defence: an id is remembered only after its line reached the disk. */
+/** Durable replay defence: an id is claimed synchronously and kept only once its line reached the disk. */
 export class Dedup {
   malformed = 0;
   readonly #path: string;
   readonly #max: number;
   readonly #ttlMs: number;
+  readonly #write: DurableWriter;
   #seen = new Map<string, number>();
 
   constructor(root: string, limits: DedupLimits = {}) {
@@ -77,6 +66,7 @@ export class Dedup {
     touchFile(this.#path);
     this.#max = limits.max ?? DEDUP_MAX;
     this.#ttlMs = limits.ttlMs ?? DEDUP_TTL_MS;
+    this.#write = limits.write ?? appendDurable;
   }
 
   get size(): number {
@@ -87,24 +77,50 @@ export class Dedup {
     return this.#seen.has(id);
   }
 
+  /**
+   * Durably drops a claim whose envelope never reached the spool, so the sender's retry is stored instead of
+   * acked as a duplicate. Append-only on purpose: rewriting the journal would race concurrent appends.
+   */
+  async forget(id: string): Promise<void> {
+    this.#seen.delete(id);
+    await this.#write(this.#path, `${JSON.stringify({ id, released: true })}\n`);
+  }
+
   async append(id: string, kind: string, nowMs: number): Promise<boolean> {
     if (this.#seen.has(id)) return false;
-    await appendDurable(this.#path, `${JSON.stringify({ id, kind, receivedAt: nowMs })}\n`);
+    // Claimed before the first await: a concurrent append of the same id must lose here, not after the write.
     this.#seen.set(id, nowMs);
-    this.#evict();
-    return true;
+    try {
+      await this.#write(this.#path, `${JSON.stringify({ id, kind, receivedAt: nowMs })}\n`);
+      this.#evict();
+      return true;
+    } catch (error) {
+      // A failed write left no line behind, so release the claim and let a retry store the id.
+      this.#seen.delete(id);
+      throw error;
+    }
   }
 
   async load(nowMs: number): Promise<void> {
     const seen = new Map<string, number>();
     let malformed = 0;
     for await (const line of readLines(this.#path)) {
-      const record = parseSeen(line);
-      if (record === undefined) {
+      const record = parseRecord(line);
+      const id = record?.["id"];
+      if (typeof id !== "string") {
         malformed += 1;
         continue;
       }
-      seen.set(record.id, record.receivedAt);
+      if (record?.["released"] === true) {
+        seen.delete(id);
+        continue;
+      }
+      const receivedAt = record?.["receivedAt"];
+      if (typeof receivedAt !== "number" || !Number.isFinite(receivedAt)) {
+        malformed += 1;
+        continue;
+      }
+      seen.set(id, receivedAt);
     }
     this.malformed = malformed;
     const kept = [...seen]
