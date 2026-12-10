@@ -57,7 +57,10 @@ export class Dedup {
   readonly #max: number;
   readonly #ttlMs: number;
   readonly #write: DurableWriter;
+  /** Only ids whose line reached the disk; a claim in flight lives in `#inflight` until then. */
   #seen = new Map<string, number>();
+  /** id → outcome of the append that claimed it: true once durable, false when its write failed. */
+  #inflight = new Map<string, Promise<boolean>>();
 
   constructor(root: string, limits: DedupLimits = {}) {
     const dir = join(root, "spool");
@@ -86,19 +89,28 @@ export class Dedup {
     await this.#write(this.#path, `${JSON.stringify({ id, released: true })}\n`);
   }
 
+  /** Every id whose line reached the disk; the spool reconciles them against what it actually stored. */
+  ids(): string[] {
+    return [...this.#seen.keys()];
+  }
+
   async append(id: string, kind: string, nowMs: number): Promise<boolean> {
     if (this.#seen.has(id)) return false;
+    const winner = this.#inflight.get(id);
+    // A claim is not a durable record: mirror the winner, and take our own turn when its write failed.
+    if (winner !== undefined) return (await winner.catch(() => false)) ? false : this.append(id, kind, nowMs);
     // Claimed before the first await: a concurrent append of the same id must lose here, not after the write.
+    // The entry is dropped before the waiters resume, so a retry never mirrors a settled claim.
+    const claim = this.#store(id, kind, nowMs).finally(() => this.#inflight.delete(id));
+    this.#inflight.set(id, claim);
+    return claim;
+  }
+
+  async #store(id: string, kind: string, nowMs: number): Promise<boolean> {
+    await this.#write(this.#path, `${JSON.stringify({ id, kind, receivedAt: nowMs })}\n`);
     this.#seen.set(id, nowMs);
-    try {
-      await this.#write(this.#path, `${JSON.stringify({ id, kind, receivedAt: nowMs })}\n`);
-      this.#evict();
-      return true;
-    } catch (error) {
-      // A failed write left no line behind, so release the claim and let a retry store the id.
-      this.#seen.delete(id);
-      throw error;
-    }
+    this.#evict();
+    return true;
   }
 
   async load(nowMs: number): Promise<void> {
