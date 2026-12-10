@@ -34,4 +34,22 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - run: bun test tests/bench
+      - name: benchmarks
+        run: |
+          # `bun test` only collects *.test.ts, so each benchmark file is named explicitly; they
+          # are part of the contract, so a missing one fails the job instead of being skipped.
+          files=(
+            ./tests/bench/frame.bench.ts
+            ./tests/bench/loopback.bench.ts
+            ./tests/bench/blob.bench.ts
+            ./tests/bench/startup.bench.ts
+          )
+          missing=0
+          for file in "${files[@]}"; do
+            if [ ! -f "$file" ]; then
+              echo "::warning::benchmark file missing: $file"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+          bun test "${files[@]}"

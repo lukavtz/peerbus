@@ -28,8 +28,8 @@ interface FakeDaemon {
   spool: Extract<DaemonFrame, { t: "inbox.items" }> | undefined;
   /** Mail the daemon pushes as soon as it is connected. */
   mail: DaemonFrame[];
-  /** Resolves once `count` client frames have arrived, so no test waits on wall-clock time. */
-  waitFor(count: number): Promise<void>;
+  /** Resolves once a client frame satisfying `predicate` has arrived, so no test waits on wall-clock time. */
+  waitFor(predicate: (frame: IpcFrame) => boolean): Promise<void>;
 }
 
 const roots: string[] = [];
@@ -63,7 +63,7 @@ async function fakeDaemon(): Promise<FakeDaemon> {
     `${JSON.stringify({ pid: process.pid, ipcPath: path, ipcToken: TOKEN, listen: "127.0.0.1:9737", startedAt: 1 })}\n`,
   );
 
-  const state = { wanted: 0, notify: (): void => {} };
+  const state = { notify: (): void => {} };
   const fake: FakeDaemon = {
     path,
     root,
@@ -72,9 +72,9 @@ async function fakeDaemon(): Promise<FakeDaemon> {
     received: [],
     spool: undefined,
     mail: [],
-    waitFor: async (count) => {
-      state.wanted = count;
-      while (fake.received.length < count) await new Promise<void>((resolve) => (state.notify = resolve));
+    waitFor: async (predicate) => {
+      // The check and the registration share a tick, so no frame can slip between them.
+      while (!fake.received.some(predicate)) await new Promise<void>((resolve) => (state.notify = resolve));
     },
   };
   const server = createServer((socket) => {
@@ -108,6 +108,11 @@ async function fakeDaemon(): Promise<FakeDaemon> {
 function mailFrame(id: string, kind: "say" | "inbox", text: string): DaemonFrame {
   const envelope = { id, kind, from: "luxvtz", to: "rea", hop: 0, text };
   return kind === "say" ? { t: "mail", envelope: { ...envelope, agent: "main" } } : { t: "mail", envelope };
+}
+
+/** The session's acknowledgement of exactly this envelope. */
+function isDelivered(id: string): (frame: IpcFrame) => boolean {
+  return (frame) => frame.t === "delivered" && frame.ids.length === 1 && frame.ids[0] === id;
 }
 
 interface LiveSession {
@@ -181,7 +186,7 @@ describe("PeerBus through the OMP SDK", () => {
     try {
       // A `nextTurn` append emits no session event, so the `delivered` frame the session writes
       // afterwards is what proves the injection is done.
-      await fake.waitFor(3);
+      await fake.waitFor(isDelivered("inbox-1"));
       const [entry] = live.entries();
       expect(entry?.customType).toBe("peerbus.mail");
       expect(entry?.attribution).toBe("agent");
@@ -195,8 +200,10 @@ describe("PeerBus through the OMP SDK", () => {
       // Context only: no turn started, so no run and no model call.
       expect(live.session.isRunActive).toBe(false);
       expect(live.events).toEqual([]);
-      expect(fake.received.map((frame) => frame.t)).toEqual(["hello", "pull", "delivered"]);
+      // `hello` is always first; the rest is a multiset, because `delivered` races the `pull` reply.
       expect(fake.received[0]).toMatchObject({ t: "hello", token: TOKEN, agent: "main", kind: "main", pid: process.pid });
+      expect(fake.received.slice(1).map((frame) => frame.t).sort()).toEqual(["delivered", "pull"]);
+      expect(fake.received.filter(isDelivered("inbox-1"))).toEqual([{ t: "delivered", ids: ["inbox-1"] }]);
     } finally {
       await live.dispose();
     }
@@ -208,7 +215,7 @@ describe("PeerBus through the OMP SDK", () => {
     const live = await peerbusSession(fake.root, withRoot(fake.root));
     try {
       await live.injected();
-      await fake.waitFor(3);
+      await fake.waitFor(isDelivered("say-1"));
       const [entry] = live.entries();
       expect(entry?.customType).toBe("peerbus.mail");
       expect(entry?.attribution).toBe("agent");
@@ -216,8 +223,10 @@ describe("PeerBus through the OMP SDK", () => {
       // The idle `aside` starts the turn by itself.
       await live.firstRun();
       expect(live.events).toContain("agent_start");
-      expect(fake.received.map((frame) => frame.t)).toEqual(["hello", "pull", "delivered"]);
-      expect(fake.received[2]).toEqual({ t: "delivered", ids: ["say-1"] });
+      // `hello` is always first; the rest is a multiset, because `delivered` races the `pull` reply.
+      expect(fake.received[0]).toMatchObject({ t: "hello" });
+      expect(fake.received.slice(1).map((frame) => frame.t).sort()).toEqual(["delivered", "pull"]);
+      expect(fake.received.filter(isDelivered("say-1"))).toEqual([{ t: "delivered", ids: ["say-1"] }]);
     } finally {
       await live.dispose();
     }

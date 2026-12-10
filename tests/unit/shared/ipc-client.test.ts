@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,8 @@ afterEach(async () => {
 async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "peerbus-ipc-"));
   roots.push(root);
+  // `IpcServer.start()` creates this directory before listening; a POSIX socket path needs it.
+  await mkdir(join(root, "run"), { recursive: true, mode: 0o700 });
   return root;
 }
 
