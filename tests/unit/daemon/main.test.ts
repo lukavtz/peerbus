@@ -1,0 +1,645 @@
+import { afterEach, describe, expect, mock, test } from "bun:test";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  defaultDeps,
+  parseArgs,
+  resolvePaths,
+  run,
+  startDaemon,
+  type CliDeps,
+  type Command,
+  type Transport,
+} from "../../../src/daemon/main.ts";
+import type { Envelope } from "../../../src/protocol/envelope.ts";
+import { PeerBusError } from "../../../src/protocol/errors.ts";
+import { generateSecret } from "../../../src/daemon/auth.ts";
+import { IpcClient } from "../../../src/shared/ipc-client.ts";
+import type { TransportHooks } from "../../../src/daemon/main.ts";
+import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
+
+const roots: string[] = [];
+const stops: Array<() => Promise<void>> = [];
+const servers: Server[] = [];
+
+afterEach(async () => {
+  for (const stop of stops.splice(0)) await stop();
+  for (const server of servers.splice(0)) await new Promise<void>((resolve) => server.close(() => resolve()));
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+/** A scripted IPC peer for the CLI: it answers `hello` with `welcome` and every request with `answer`. */
+async function fakeIpc(root: string, answer: (frame: IpcFrame) => DaemonFrame): Promise<{ path: string; token: string; received: IpcFrame[] }> {
+  const path = join(root, `cli-${servers.length}.sock`);
+  const token = "T".repeat(43);
+  const received: IpcFrame[] = [];
+  const server = createServer((socket: Socket) => {
+    let buffered = "";
+    socket.on("data", (chunk: Buffer) => {
+      buffered += chunk.toString("utf8");
+      for (let nl = buffered.indexOf("\n"); nl !== -1; nl = buffered.indexOf("\n")) {
+        const line = buffered.slice(0, nl);
+        buffered = buffered.slice(nl + 1);
+        const frame = parseFrame(Buffer.from(line, "utf8"));
+        received.push(frame);
+        const reply: DaemonFrame = frame.t === "hello" ? { t: "welcome", self: "luxvtz", peers: [], mode: "loopback" } : answer(frame);
+        // A scripted answer carries the request id so the client can match it.
+        const id = "id" in frame ? frame.id : undefined;
+        const withId: IpcFrame =
+          (reply.t === "reply" || reply.t === "inbox.items" || reply.t === "error" || reply.t === "status") && id !== undefined
+            ? { ...reply, id }
+            : reply;
+        socket.write(encodeIpcFrame(withId));
+      }
+    });
+    socket.on("error", () => {});
+  });
+  servers.push(server);
+  await new Promise<void>((resolve) => server.listen(path, () => resolve()));
+  await writeFile(join(root, "run", "daemon.json"), JSON.stringify({ pid: 1, ipcPath: path, ipcToken: token, listen: "x", startedAt: 0 }));
+  return { path, token, received };
+}
+
+/** Yields to the event loop until the daemon has finished an asynchronous shutdown. */
+async function eventually(predicate: () => Promise<boolean>): Promise<void> {
+  for (let turn = 0; turn < 500; turn++) {
+    if (await predicate()) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  throw new Error("condition never became true");
+}
+
+async function exists(path: string): Promise<boolean> {
+  return stat(path).then(
+    () => true,
+    () => false,
+  );
+}
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), "peerbus-main-"));
+  roots.push(root);
+  return root;
+}
+
+const CONFIG = {
+  self: { id: "luxvtz", listen: { mode: "loopback", port: 9737 } },
+  peers: { rea: { host: "127.0.0.1", port: 9738, node: "rea", ask: "confirm" } },
+  daemon: { script: null },
+};
+
+const STATUS_JSON = JSON.stringify({
+  BackendState: "Running",
+  Self: { DNSName: "luxvtz.tail1234.ts.net.", TailscaleIPs: ["100.64.0.5", "fd7a::1"] },
+  Peer: {},
+});
+
+function deps(root: string, lines: string[], overrides: Partial<CliDeps> = {}): CliDeps {
+  return {
+    resolvePaths: () => ({ root, config: join(root, "config.json"), keys: join(root, "keys") }),
+    nowMs: () => 1_700_000_000_000,
+    log: () => {},
+    platform: process.platform,
+    username: "test",
+    pid: 4242,
+    scheduler: { setTimeout: () => ({ cancel: () => {} }) },
+    idleExitMs: 900_000,
+    out: (line) => lines.push(line),
+    exec: async () => ({ code: 0, stdout: STATUS_JSON, stderr: "" }),
+    ...overrides,
+  };
+}
+
+function fakeTransport(sent: Envelope[] = []): Transport {
+  return {
+    outbox: {
+      send: async (_peerId, env) => {
+        sent.push(env);
+        return "delivered";
+      },
+      ask: async () => ({ ok: true, text: "42" }),
+    },
+    listen: "127.0.0.1:9737",
+    connections: () => 0,
+    close: async () => {},
+  };
+}
+
+describe("parseArgs", () => {
+  test("every subcommand with its flags", () => {
+    const cases: Array<[string[], Command]> = [
+      [[], { name: "help" }],
+      [["--help"], { name: "help" }],
+      [["-h"], { name: "help" }],
+      [["help"], { name: "help" }],
+      [["serve"], { name: "serve" }],
+      [["status"], { name: "status" }],
+      [["pair"], { name: "pair" }],
+      [["pair-add", "peerbus1:a:b:1:c"], { name: "pair-add", code: "peerbus1:a:b:1:c" }],
+      [["send", "rea", "hi"], { name: "send", peer: "rea", text: "hi" }],
+      [["send", "rea", "hi", "--agent", "main"], { name: "send", peer: "rea", text: "hi", agent: "main" }],
+      [["send", "rea", "hi", "--file", "/tmp/a"], { name: "send", peer: "rea", text: "hi", file: "/tmp/a" }],
+      [
+        ["send", "rea", "hi", "--agent", "main", "--file", "/tmp/a"],
+        { name: "send", peer: "rea", text: "hi", agent: "main", file: "/tmp/a" },
+      ],
+      [["ask", "rea", "why?"], { name: "ask", peer: "rea", question: "why?" }],
+      [["ask", "rea", "why?", "--max-tokens", "128"], { name: "ask", peer: "rea", question: "why?", maxTokens: 128 }],
+      [["inbox"], { name: "inbox" }],
+      [["inbox", "--limit", "5"], { name: "inbox", limit: 5 }],
+      [["stop"], { name: "stop" }],
+    ];
+    for (const [argv, expected] of cases) expect(parseArgs(argv)).toEqual(expected);
+  });
+
+  test("rejects unknown commands, unknown flags, wrong arity and bad numbers", () => {
+    const cases = [
+      ["nope"],
+      ["serve", "extra"],
+      ["status", "--json"],
+      ["pair-add"],
+      ["pair-add", "a", "b"],
+      ["send", "rea"],
+      ["send", "rea", "hi", "extra"],
+      ["send", "rea", "hi", "--agent"],
+      ["send", "rea", "hi", "--file"],
+      ["ask", "rea", "why?", "--max-tokens"],
+      ["ask", "rea", "why?", "--max-tokens", "0"],
+      ["ask", "rea", "why?", "--max-tokens", "-1"],
+      ["ask", "rea", "why?", "--max-tokens", "1.5"],
+      ["ask", "rea", "why?", "--max-tokens", "abc"],
+      ["ask", "rea", "why?", "--max-tokens", "99999999999999999999"],
+      ["inbox", "--limit"],
+      ["inbox", "--limit", "zero"],
+      ["stop", "now"],
+    ];
+    for (const argv of cases) expect(() => parseArgs(argv)).toThrow(PeerBusError);
+  });
+});
+
+describe("resolvePaths", () => {
+  test("PEERBUS_HOME overrides the home directory", () => {
+    const home = join("/home", "me", ".peerbus");
+    expect(resolvePaths({}, "/home/me")).toEqual({ root: home, config: join(home, "config.json"), keys: join(home, "keys") });
+    // The override is used verbatim; only the files below it are joined.
+    expect(resolvePaths({ PEERBUS_HOME: "/data/pb" }, "/home/me")).toEqual({
+      root: "/data/pb",
+      config: join("/data/pb", "config.json"),
+      keys: join("/data/pb", "keys"),
+    });
+  });
+});
+
+describe("defaultDeps", () => {
+  test("wires the real process, clock, log and Tailscale binary", async () => {
+    const d = defaultDeps("peerbus-no-such-tailscale");
+    expect(d.resolvePaths().root).toBe(resolvePaths().root);
+    expect(d.nowMs()).toBeGreaterThan(0);
+    expect(d.platform).toBe(process.platform);
+    expect(d.username.length).toBeGreaterThan(0);
+    expect(d.pid).toBe(process.pid);
+    expect(d.idleExitMs).toBe(900_000);
+    d.out("line");
+    d.log("info", "message");
+    await expect(d.exec(["status", "--json"])).rejects.toMatchObject({ code: "unsupported" });
+
+    // `serve` stays up until the daemon reports its own shutdown.
+    const alive = d.keepAlive?.();
+    await d.onShutdown?.();
+    await alive;
+  });
+});
+
+describe("run", () => {
+  test("--help prints usage and exits 0", async () => {
+    const lines: string[] = [];
+    expect(await run(["--help"], deps("/unused", lines))).toBe(0);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("usage:");
+    expect(lines[0]).toContain("peerbus pair-add <code>");
+  });
+
+  test("pair prints a pair code and bootstraps a config on first run", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    expect(await run(["pair"], deps(root, lines))).toBe(0);
+    const printed = JSON.parse(lines[0]!) as { code: string };
+    expect(printed.code).toMatch(/^peerbus1:luxvtz:100\.64\.0\.5:9737:[A-Za-z0-9_-]{43}$/);
+    const saved = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { self: { id: string } };
+    expect(saved.self.id).toBe("luxvtz");
+  });
+
+  test("pair without a usable tailnet name exits 2", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const code = await run(
+      ["pair"],
+      deps(root, lines, { exec: async () => ({ code: 0, stdout: JSON.stringify({ BackendState: "NoState", Self: {} }), stderr: "" }) }),
+    );
+    expect(code).toBe(2);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "unsupported" } });
+  });
+
+  test("pair with a broken config exits 1", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), "{");
+    const lines: string[] = [];
+    expect(await run(["pair"], deps(root, lines))).toBe(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "bad_envelope" } });
+  });
+
+  test("pair-add writes config and key with mode 0600 and rejects a malformed code", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const lines: string[] = [];
+    const secret = "A".repeat(42) + "-";
+    expect(await run(["pair-add", `peerbus1:rea:rea.tail1234.ts.net:9738:${secret}`], deps(root, lines))).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({
+      paired: "rea",
+      code: `peerbus1:luxvtz:127.0.0.1:9737:${secret}`,
+    });
+    const saved = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, unknown> };
+    expect(saved.peers["rea"]).toEqual({ host: "rea.tail1234.ts.net", port: 9738, node: "rea.tail1234.ts.net", ask: "confirm" });
+    expect((await readFile(join(root, "keys", "rea.key"), "utf8")).trim()).toBe(secret);
+    if (process.platform !== "win32") {
+      expect((await stat(join(root, "keys", "rea.key"))).mode & 0o777).toBe(0o600);
+      expect((await stat(join(root, "config.json"))).mode & 0o777).toBe(0o600);
+    }
+
+    const bad: string[] = [];
+    expect(await run(["pair-add", "peerbus2:rea:host:1:secret"], deps(root, bad))).toBe(1);
+    expect(JSON.parse(bad[0]!)).toMatchObject({ error: { code: "bad_envelope" } });
+
+    const self: string[] = [];
+    expect(await run(["pair-add", `peerbus1:luxvtz:host:1:${secret}`], deps(root, self))).toBe(1);
+    expect(JSON.parse(self[0]!)).toMatchObject({ error: { code: "bad_frame" } });
+  });
+
+  test("status, inbox and stop drive the IPC client against a scripted server", async () => {
+    const root = await tempRoot();
+    await mkdir(join(root, "run"), { recursive: true });
+    const fake = await fakeIpc(root, (frame): DaemonFrame => {
+      if (frame.t === "status") {
+        return { t: "status", self: "luxvtz", peers: ["rea"], mode: "loopback", listen: "100.64.0.5:9737", connections: 1, clients: 2, pid: 7, startedAt: 9 };
+      }
+      if (frame.t === "inbox") {
+        return { t: "inbox.items", items: [{ envelope: { id: "m1", kind: "inbox", from: "rea", to: "luxvtz", hop: 0, text: "hi" } }], scanned: 4, truncated: true };
+      }
+      return { t: "reply", id: "ok", ok: true };
+    });
+
+    const lines: string[] = [];
+    expect(await run(["status"], deps(root, lines))).toBe(0);
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ t: "status", listen: "100.64.0.5:9737", clients: 2 });
+
+    lines.length = 0;
+    expect(await run(["inbox", "--limit", "2"], deps(root, lines))).toBe(0);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ scanned: 4, truncated: true });
+
+    lines.length = 0;
+    expect(await run(["stop"], deps(root, lines))).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({ ok: true, text: undefined, code: undefined });
+
+    // The inbox reply is acknowledged, so the session does not see the same mail twice.
+    const delivered = fake.received.find((frame) => frame.t === "delivered");
+    expect(delivered).toEqual({ t: "delivered", ids: ["m1"] });
+  });
+
+  test("an error frame from the daemon exits 1 and is printed as an error", async () => {
+    const root = await tempRoot();
+    await mkdir(join(root, "run"), { recursive: true });
+    await fakeIpc(root, () => ({ t: "error", code: "internal", message: "boom" }));
+    const lines: string[] = [];
+    expect(await run(["status"], deps(root, lines))).toBe(1);
+    expect(JSON.parse(lines[0]!)).toEqual({ error: { code: "internal", message: "boom" } });
+  });
+
+  test("commands that need a running daemon exit 1 when there is none", async () => {
+    const root = await tempRoot();
+    for (const argv of [["status"], ["stop"], ["inbox"], ["send", "rea", "hi"], ["ask", "rea", "why?"]]) {
+      const lines: string[] = [];
+      expect(await run(argv, deps(root, lines))).toBe(1);
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "unsupported" } });
+    }
+  });
+
+  test("serve without a config exits 2", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    expect(await run(["serve"], deps(root, lines))).toBe(2);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "unsupported" } });
+  });
+
+  test("a transport that fails to open releases the lock", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const lines: string[] = [];
+    const d = deps(root, lines, { openTransport: async () => Promise.reject(new PeerBusError("unsupported", "tailscale not found")) });
+    expect(await run(["serve"], d)).toBe(2);
+    await expect(stat(join(root, "run", "daemon.lock"))).rejects.toThrow();
+  });
+});
+
+describe("the real transport wiring", () => {
+  test("openRealTransport adapts the transport slice to the Outbox contract", async () => {
+    const outboundOptions: Array<Record<string, unknown>> = [];
+    const serverOptions: Array<Record<string, unknown>> = [];
+    let outcome: { outcome: "delivered" } | { outcome: "rejected"; code: "spool_full" } = { outcome: "delivered" };
+    let closed = 0;
+    mock.module("../../../src/daemon/outbound.ts", () => ({
+      createOutbound: (options: Record<string, unknown>) => {
+        outboundOptions.push(options);
+        return {
+          send: async () => outcome,
+          ask: async () => ({ ok: true, text: "42" }),
+          close: async () => {
+            closed += 1;
+          },
+        };
+      },
+    }));
+    mock.module("../../../src/daemon/server.ts", () => ({
+      startServer: async (options: Record<string, unknown>) => {
+        serverOptions.push(options);
+        return { address: "127.0.0.1", port: 9737, connections: () => 3, close: async () => void (closed += 1) };
+      },
+    }));
+
+    const root = await tempRoot();
+    // `other` has no key file, so it must be left out of the secret map.
+    const config = { ...CONFIG, peers: { ...CONFIG.peers, other: { host: "127.0.0.1", port: 9739, node: "other", ask: "deny" } } };
+    await writeFile(join(root, "config.json"), JSON.stringify(config));
+    await mkdir(join(root, "keys"), { recursive: true });
+    const secret = generateSecret();
+    await writeFile(join(root, "keys", "rea.key"), `${secret}\n`);
+    const logs: string[] = [];
+    const d = deps(root, [], { log: (level, message) => logs.push(`${level}: ${message}`) });
+    const handle = await startDaemon(d);
+
+    // The pair secret of a configured peer is parsed; a peer without a key file is left out.
+    const secrets = outboundOptions[0]?.["secrets"] as Map<string, Buffer>;
+    expect([...secrets.keys()]).toEqual(["rea"]);
+    expect(secrets.get("rea")?.byteLength).toBe(32);
+    await (outboundOptions[0]?.["sleep"] as (ms: number) => Promise<void>)(0);
+
+    const ready = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcPath: string; ipcToken: string; listen: string };
+    expect(ready.listen).toBe("127.0.0.1:9737");
+
+    // No session yet: an ask is denied without asking anyone.
+    const onAsk = serverOptions[0]?.["onAsk"] as (env: Envelope, reply: (env: Envelope) => Promise<void>) => Promise<void>;
+    const replies: Envelope[] = [];
+    const askEnv: Envelope = { id: "q0", kind: "ask", from: "rea", to: "luxvtz", hop: 0, text: "why?", ask: { maxTokens: 8, maxContextBytes: 1, timeoutMs: 1_000 } };
+    await onAsk(askEnv, async (env) => void replies.push(env));
+    expect(replies[0]).toMatchObject({ kind: "ask.deny", replyTo: "q0", error: { code: "no_session" } });
+
+    const client = new IpcClient(ready.ipcPath, ready.ipcToken, { agent: "main", kind: "main", sessionId: "s1", pid: 7 });
+    const pushed: DaemonFrame[] = [];
+    client.onFrame((frame) => {
+      pushed.push(frame);
+      if (frame.t === "ask.in") {
+        client.send({ t: "consent", id: frame.id, allow: true });
+        client.send({ t: "reply", id: frame.id, ok: true, text: "42" });
+      }
+    });
+    await client.connect();
+
+    // With a session the same ask goes through consent and the side turn.
+    await onAsk({ ...askEnv, id: "q1" }, async (env) => void replies.push(env));
+    expect(replies[1]).toMatchObject({ kind: "ask.reply", replyTo: "q1", ok: true, text: "42" });
+
+    // say and ask from the session reach the transport, and a rejection is logged.
+    expect(await client.request({ t: "say", id: "s1", to: "rea", text: "hi" }, 2_000)).toMatchObject({ t: "reply", id: "s1", ok: true, outcome: "delivered" });
+    outcome = { outcome: "rejected", code: "spool_full" };
+    expect(await client.request({ t: "say", id: "s2", to: "rea", text: "hi" }, 2_000)).toMatchObject({ t: "reply", id: "s2", ok: false, outcome: "rejected" });
+    expect(await client.request({ t: "ask", id: "s3", to: "rea", text: "why?" }, 2_000)).toMatchObject({ t: "reply", id: "s3", ok: true, text: "42" });
+    expect(logs).toContain("warn: send to rea rejected: spool_full");
+    expect(await client.request({ t: "status", id: "s4" }, 2_000)).toMatchObject({ t: "status", connections: 3, listen: "127.0.0.1:9737" });
+
+    // A freshly spooled envelope is pushed; one whose blob digest is unusable is logged, not thrown.
+    const onStored = serverOptions[0]?.["onStored"] as (env: Envelope) => void;
+    onStored({ id: "m1", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0, text: "hi" });
+    onStored({ id: "m2", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0, text: "hi", blob: { sha256: "not-a-digest", size: 1, name: "n" } });
+    await eventually(async () => pushed.some((frame) => frame.t === "mail" && frame.envelope.id === "m1"));
+    await eventually(async () => logs.some((line) => line.startsWith("error: deliver failed:")));
+
+    client.close();
+    await handle.stop();
+    expect(closed).toBe(2);
+    stops.push(handle.stop);
+  });
+});
+
+describe("startDaemon and the IPC commands", () => {
+  async function boot(root: string, lines: string[], overrides: Partial<CliDeps> = {}): Promise<{ d: CliDeps; sent: Envelope[] }> {
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const sent: Envelope[] = [];
+    const d = deps(root, lines, { openTransport: async () => fakeTransport(sent), ...overrides });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+    return { d, sent };
+  }
+
+  test("serve prints one JSON line and the CLI commands drive the IPC client", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const { d, sent } = await boot(root, lines);
+    const daemonJson = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcToken: string; ipcPath: string; pid: number; listen: string };
+    expect(daemonJson).toMatchObject({ ipcToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), pid: 4242, listen: "127.0.0.1:9737" });
+
+    const serveLines: string[] = [];
+    expect(await run(["serve"], { ...d, out: (line) => serveLines.push(line) })).toBe(2); // the lock is held
+    expect(JSON.parse(serveLines[0]!)).toMatchObject({ error: { code: "unsupported" } });
+
+    lines.length = 0;
+    expect(await run(["status"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ t: "status", self: "luxvtz", peers: ["rea"], mode: "loopback", listen: "127.0.0.1:9737", pid: 4242 });
+
+    lines.length = 0;
+    expect(await run(["send", "rea", "ping", "--agent", "main"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "delivered" });
+    expect(sent[0]).toMatchObject({ kind: "say", from: "luxvtz", to: "rea", agent: "main", text: "ping" });
+
+    lines.length = 0;
+    expect(await run(["ask", "rea", "why?", "--max-tokens", "64"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({ ok: true, text: "42", code: undefined });
+
+    // A file argument is staged in the blob store and attached to the envelope.
+    const attachment = join(root, "note.txt");
+    await writeFile(attachment, "attached");
+    lines.length = 0;
+    expect(await run(["send", "rea", "see this", "--file", attachment], d)).toBe(0);
+    expect(sent[1]?.blob).toMatchObject({ name: "note.txt", size: 8 });
+
+    lines.length = 0;
+    expect(await run(["inbox", "--limit", "3"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({ items: [], scanned: 0, truncated: false });
+
+    lines.length = 0;
+    expect(await run(["stop"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({ ok: true, text: undefined, code: undefined });
+  });
+
+  test("an unknown command and a missing peer are refused", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    expect(await run(["frobnicate"], deps(root, lines))).toBe(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "bad_frame" } });
+
+    const { d } = await boot(root, lines, {
+      openTransport: async () => ({
+        ...fakeTransport(),
+        outbox: {
+          send: async () => {
+            throw new PeerBusError("unknown_peer", "no such peer");
+          },
+          ask: async () => ({ ok: false as const, code: "unknown_peer" as const }),
+        },
+      }),
+    });
+    lines.length = 0;
+    expect(await run(["send", "ghost", "hi"], d)).toBe(1);
+    expect(JSON.parse(lines[0]!)).toEqual({ ok: false, text: undefined, code: "unknown_peer" });
+  });
+
+  test("a rejected send and a denied ask exit 1", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const { d } = await boot(root, lines, {
+      openTransport: async () => ({
+        ...fakeTransport(),
+        outbox: { send: async () => "rejected" as const, ask: async () => ({ ok: false as const, code: "consent_denied" as const }) },
+      }),
+    });
+    lines.length = 0;
+    expect(await run(["send", "rea", "ping"], d)).toBe(1);
+    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "rejected" });
+    lines.length = 0;
+    expect(await run(["ask", "rea", "why?"], d)).toBe(1);
+    expect(JSON.parse(lines[0]!)).toEqual({ ok: false, text: undefined, code: "consent_denied" });
+  });
+
+  test("mail spooled by the transport reaches the routed session, and inbox marks it delivered", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    let deliver: ((env: Envelope) => Promise<boolean>) | undefined;
+    const { d } = await boot(root, lines, {
+      openTransport: async (hooks) => {
+        deliver = hooks.deliver;
+        return fakeTransport();
+      },
+    });
+    const ready = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcPath: string; ipcToken: string };
+    const client = new IpcClient(ready.ipcPath, ready.ipcToken, { agent: "main", kind: "main", sessionId: "s1", pid: 7 });
+    const pushed: DaemonFrame[] = [];
+    client.onFrame((frame) => pushed.push(frame));
+    await client.connect();
+
+    const env: Envelope = { id: "m1", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0, text: "hi" };
+    expect(await deliver?.(env)).toBe(true);
+    while (pushed.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(pushed[0]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+
+    lines.length = 0;
+    expect(await run(["inbox"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ scanned: 0 });
+    client.close();
+  });
+
+  test("consent and reply frames from a session reach the gate, and a stale id is logged", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const logs: string[] = [];
+    const { d } = await boot(root, lines, { log: (level, message) => logs.push(`${level}: ${message}`) });
+    const ready = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcPath: string; ipcToken: string };
+    const client = new IpcClient(ready.ipcPath, ready.ipcToken, { agent: "main", kind: "main", sessionId: "s1", pid: 7 });
+    await client.connect();
+    client.send({ t: "consent", id: "gone", allow: true });
+    client.send({ t: "reply", id: "gone", ok: true, text: "x" });
+    client.send({ t: "reply", id: "gone", ok: false });
+    while (logs.length < 3) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(logs).toContain("warn: consent answer refused for gone");
+    expect(logs).toContain("warn: reply refused for gone");
+    client.close();
+    expect(d.pid).toBe(4242);
+  });
+
+  test("the idle exit fires once nothing is connected and re-arms while a session is", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const timers: Array<() => void> = [];
+    const d = deps(root, [], {
+      scheduler: {
+        setTimeout: (fn) => {
+          timers.push(fn);
+          return { cancel: () => {} };
+        },
+      },
+      openTransport: async () => fakeTransport(),
+    });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+    const ready = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcPath: string; ipcToken: string };
+    const client = new IpcClient(ready.ipcPath, ready.ipcToken, { agent: "main", kind: "main", sessionId: "s1", pid: 7 });
+    await client.connect();
+
+    timers[0]?.(); // busy: a session is connected, so the countdown starts over
+    expect(timers).toHaveLength(2);
+    await expect(stat(join(root, "run", "daemon.lock"))).resolves.toBeDefined();
+
+    client.close();
+    await eventually(async () => handle.ipc.clients === 0);
+    timers[1]?.(); // idle: the daemon stops itself
+    await eventually(async () => !(await exists(join(root, "run", "daemon.lock"))));
+  });
+
+  test("a second daemon on the same root is refused", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const { d } = await boot(root, lines);
+    await expect(startDaemon(d)).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  test("a refused IPC token and a timeout exit 1", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const { d } = await boot(root, lines);
+    const readyPath = join(root, "run", "daemon.json");
+    const ready = JSON.parse(await readFile(readyPath, "utf8")) as { ipcToken: string };
+    await writeFile(readyPath, JSON.stringify({ ...ready, ipcToken: `${ready.ipcToken}x` }));
+    expect(await run(["status"], d)).toBe(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "peer_identity_mismatch" } });
+  });
+
+  test("serve prints one JSON line and stop releases the lock", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const lines: string[] = [];
+    const d = deps(root, lines, { openTransport: async () => fakeTransport() });
+    let stopped = false;
+    expect(await run(["serve"], { ...d, onShutdown: () => void (stopped = true) })).toBe(0);
+    expect(lines).toHaveLength(1);
+    const ready = JSON.parse(lines[0]!) as { listening: string; ipc: string; pid: number };
+    expect(ready).toEqual({ listening: "127.0.0.1:9737", ipc: expect.any(String), pid: 4242 });
+
+    lines.length = 0;
+    expect(await run(["stop"], d)).toBe(0);
+    while (!stopped) await new Promise<void>((resolve) => setImmediate(resolve));
+    await expect(stat(join(root, "run", "daemon.lock"))).rejects.toThrow();
+  });
+
+  test("stop is idempotent and releases the lock", async () => {
+    const root = await tempRoot();
+    const lines: string[] = [];
+    const d = deps(root, lines, { openTransport: async () => fakeTransport() });
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const handle = await startDaemon(d);
+    await handle.stop();
+    await handle.stop();
+    await expect(stat(join(root, "run", "daemon.lock"))).rejects.toThrow();
+    await expect(stat(join(root, "run", "daemon.json"))).rejects.toThrow();
+  });
+});

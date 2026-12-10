@@ -1,0 +1,529 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { createConnection, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { IpcServer, generateIpcToken, ipcPathFor, type IpcServerDeps } from "../../../src/daemon/ipc-server.ts";
+import type { Envelope } from "../../../src/protocol/envelope.ts";
+import { PeerBusError, type PeerBusCode } from "../../../src/protocol/errors.ts";
+import { IPC_MAX_FRAME_BYTES } from "../../../src/protocol/limits.ts";
+import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
+
+const TOKEN = generateIpcToken();
+
+interface Harness {
+  server: IpcServer;
+  path: string;
+  root: string;
+  sent: Array<{ peerId: string; env: Envelope; waitMs: number }>;
+  asked: Array<{ peerId: string; env: Envelope; timeoutMs: number }>;
+  marked: Array<{ ids: readonly string[]; sessionId: string }>;
+  consents: Array<{ id: string; allow: boolean }>;
+  replies: Array<{ id: string; ok: boolean; text: string | undefined; code: PeerBusCode | undefined }>;
+  stops: number;
+  logs: string[];
+  mailbox: { items: Envelope[]; scanned: number; truncated: boolean };
+  outcome: "delivered" | "duplicate" | "pending" | "rejected";
+  askResult: { ok: true; text: string } | { ok: false; code: PeerBusCode };
+  askError: Error | undefined;
+  sendError: Error | undefined;
+  blobs: Set<string>;
+}
+
+const servers: IpcServer[] = [];
+const roots: string[] = [];
+
+afterEach(async () => {
+  for (const server of servers.splice(0)) await server.close();
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+function envelope(id: string, agent?: string): Envelope {
+  const env: Envelope = { id, kind: agent === undefined ? "inbox" : "say", from: "rea", to: "luxvtz", hop: 0, text: `hi ${id}` };
+  if (agent !== undefined) env.agent = agent;
+  return env;
+}
+
+async function harness(overrides: Partial<IpcServerDeps> = {}): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), "peerbus-ipcsrv-"));
+  roots.push(root);
+  const state: Harness = {
+    server: undefined as unknown as IpcServer,
+    path: "",
+    root,
+    sent: [],
+    asked: [],
+    marked: [],
+    consents: [],
+    replies: [],
+    stops: 0,
+    logs: [],
+    mailbox: { items: [], scanned: 0, truncated: false },
+    outcome: "delivered",
+    askResult: { ok: true, text: "answer" },
+    askError: undefined,
+    sendError: undefined,
+    blobs: new Set(),
+  };
+  state.server = new IpcServer({
+    root,
+    token: TOKEN,
+    self: "luxvtz",
+    peers: ["rea"],
+    mode: "loopback",
+    platform: process.platform,
+    username: "test",
+    nowMs: () => 1_700_000_000_000,
+    outbox: () => ({
+      send: async (peerId, env, waitMs) => {
+        state.sent.push({ peerId, env, waitMs });
+        if (state.sendError !== undefined) throw state.sendError;
+        return state.outcome;
+      },
+      ask: async (peerId, env, timeoutMs) => {
+        state.asked.push({ peerId, env, timeoutMs });
+        if (state.askError !== undefined) throw state.askError;
+        return state.askResult;
+      },
+    }),
+    mailbox: {
+      undelivered: async (limit) => ({
+        items: state.mailbox.items.slice(0, limit),
+        scanned: state.mailbox.scanned,
+        truncated: state.mailbox.truncated,
+      }),
+      markDelivered: async (ids, sessionId) => {
+        state.marked.push({ ids, sessionId });
+      },
+    },
+    status: () => ({ listen: "127.0.0.1:9737", connections: 2, pid: 99, startedAt: 1_700_000_000_000 }),
+    blobPath: async (sha256) => (state.blobs.has(sha256) ? join(root, "blobs", sha256) : undefined),
+    stageFile: async (path) => ({ sha256: "c".repeat(64), size: 3, name: path }),
+    onConsent: (id, allow) => state.consents.push({ id, allow }),
+    onReply: (id, ok, text, code) => state.replies.push({ id, ok, text, code }),
+    onStop: () => {
+      state.stops += 1;
+    },
+    log: (message) => state.logs.push(message),
+    ...overrides,
+  });
+  servers.push(state.server);
+  state.path = await state.server.start();
+  return state;
+}
+
+interface Peer {
+  socket: Socket;
+  frames: IpcFrame[];
+  closed: boolean;
+  write(frame: IpcFrame): void;
+  raw(data: string): void;
+  /** Resolves once `count` frames have arrived. */
+  waitFor(count: number): Promise<void>;
+}
+
+const peers: Peer[] = [];
+
+afterEach(() => {
+  for (const peer of peers.splice(0)) peer.socket.destroy();
+});
+
+async function connect(path: string, hello: IpcFrame | string): Promise<Peer> {
+  const socket = createConnection(path);
+  const state = { frames: 0, wanted: 0, notify: (): void => {} };
+  const peer: Peer = {
+    socket,
+    frames: [],
+    closed: false,
+    write: (frame) => socket.write(encodeIpcFrame(frame)),
+    raw: (data) => socket.write(data),
+    waitFor: async (count) => {
+      state.wanted = count;
+      while (state.frames < count) await new Promise<void>((resolve) => (state.notify = resolve));
+    },
+  };
+  peers.push(peer);
+  let buffered = "";
+  socket.on("data", (chunk: Buffer) => {
+    buffered += chunk.toString("utf8");
+    for (let nl = buffered.indexOf("\n"); nl !== -1; nl = buffered.indexOf("\n")) {
+      const line = buffered.slice(0, nl);
+      buffered = buffered.slice(nl + 1);
+      peer.frames.push(parseFrame(Buffer.from(line, "utf8")));
+      state.frames += 1;
+      state.notify();
+    }
+  });
+  socket.on("close", () => {
+    peer.closed = true;
+  });
+  socket.on("error", () => {});
+  await new Promise<void>((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  if (typeof hello === "string") socket.write(hello);
+  else peer.write(hello);
+  return peer;
+}
+
+const hello = (agent: string, kind: "main" | "sub", token = TOKEN): IpcFrame => ({
+  t: "hello",
+  token,
+  agent,
+  kind,
+  sessionId: `session-${agent}`,
+  pid: 1,
+});
+
+describe("ipcPathFor", () => {
+  test("names a pipe on Windows and a socket file elsewhere", () => {
+    expect(ipcPathFor("/root", "linux", "me")).toBe(join("/root", "run", "ipc.sock"));
+    const pipe = ipcPathFor("C:\\root", "win32", "me");
+    expect(pipe.startsWith("\\\\.\\pipe\\peerbus-me-")).toBe(true);
+    expect(pipe).toMatch(/^\\\\\.\\pipe\\peerbus-me-[0-9a-f]{8}$/);
+    expect(ipcPathFor("C:\\root", "win32", "me")).not.toBe(pipe);
+  });
+});
+
+describe("IpcServer", () => {
+  test("valid hello gets a welcome; the socket is private on POSIX", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    expect(peer.frames[0]).toEqual({ t: "welcome", self: "luxvtz", peers: ["rea"], mode: "loopback" });
+    expect(h.server.clients).toBe(1);
+    expect(h.server.token).toBe(TOKEN);
+    if (process.platform !== "win32") {
+      expect((await stat(h.path)).mode & 0o777).toBe(0o600);
+      expect((await stat(join(h.root, "run"))).mode & 0o777).toBe(0o700);
+    }
+  });
+
+  test("a bad token gets {ok:false,close:true} and a half-close", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main", `${TOKEN}x`));
+    await peer.waitFor(1);
+    expect(peer.frames[0]).toEqual({ t: "hello", ok: false, close: true });
+    await waitClosed(peer);
+    expect(h.server.clients).toBe(0);
+
+    const short = await connect(h.path, hello("main", "main", "short"));
+    await short.waitFor(1);
+    expect(short.frames[0]).toEqual({ t: "hello", ok: false, close: true });
+  });
+
+  test("no frame is accepted before hello", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, { t: "status" });
+    await peer.waitFor(1);
+    expect(peer.frames[0]).toMatchObject({ t: "error", code: "bad_frame" });
+    await waitClosed(peer);
+
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+    second.write(hello("main", "main"));
+    await second.waitFor(2);
+    expect(second.frames[1]).toMatchObject({ t: "error", code: "bad_frame" });
+
+    const third = await connect(h.path, { t: "hello", ok: true });
+    await third.waitFor(1);
+    expect(third.frames[0]).toMatchObject({ t: "error", code: "bad_frame" });
+  });
+
+  test("an oversized or malformed frame destroys the connection", async () => {
+    const h = await harness();
+    const big = await connect(h.path, hello("main", "main"));
+    await big.waitFor(1);
+    big.raw(`${"x".repeat(IPC_MAX_FRAME_BYTES + 10)}\n`);
+    await waitClosed(big);
+
+    const endless = await connect(h.path, hello("main", "main"));
+    await endless.waitFor(1);
+    endless.raw("x".repeat(IPC_MAX_FRAME_BYTES + 10));
+    await waitClosed(endless);
+
+    const malformed = await connect(h.path, hello("main", "main"));
+    await malformed.waitFor(1);
+    malformed.raw('{"t":"say","to":"rea","text":"hi","__proto__":1}\n');
+    await malformed.waitFor(2);
+    expect(malformed.frames[1]).toMatchObject({ t: "error", code: "bad_frame" });
+    await waitClosed(malformed);
+
+    const daemonFrame = await connect(h.path, hello("main", "main"));
+    await daemonFrame.waitFor(1);
+    daemonFrame.write({ t: "welcome", self: "x", peers: [], mode: "loopback" });
+    await daemonFrame.waitFor(2);
+    expect(daemonFrame.frames[1]).toMatchObject({ t: "error", code: "bad_frame" });
+  });
+
+  test("say reaches the outbox and the reply carries the outcome", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "say", id: "r1", to: "rea", agent: "main", text: "hello", file: "/tmp/a.txt" });
+    await peer.waitFor(2);
+    expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]?.peerId).toBe("rea");
+    expect(h.sent[0]?.waitMs).toBe(10_000);
+    expect(h.sent[0]?.env).toMatchObject({ kind: "say", from: "luxvtz", to: "rea", agent: "main", text: "hello" });
+    expect(h.sent[0]?.env.blob).toEqual({ sha256: "c".repeat(64), size: 3, name: "/tmp/a.txt" });
+    expect(peer.frames[1]).toEqual({ t: "reply", id: "r1", ok: true, outcome: "delivered" });
+
+    h.outcome = "rejected";
+    peer.write({ t: "say", to: "rea", text: "again" });
+    await peer.waitFor(3);
+    expect(peer.frames[2]).toMatchObject({ t: "reply", ok: false, outcome: "rejected" });
+
+    h.sendError = new PeerBusError("spool_full", "spool full");
+    peer.write({ t: "say", to: "rea", text: "boom" });
+    await peer.waitFor(4);
+    expect(peer.frames[3]).toMatchObject({ t: "reply", ok: false, code: "spool_full" });
+
+    h.sendError = new Error("plain");
+    peer.write({ t: "say", to: "rea", text: "boom" });
+    await peer.waitFor(5);
+    expect(peer.frames[4]).toMatchObject({ t: "reply", ok: false, code: "internal" });
+    expect(h.logs).toContain("ipc request failed: internal");
+  });
+
+  test("ask reaches the outbox and returns the answer or the code", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "ask", id: "q1", to: "rea", text: "why?", maxTokens: 64, timeoutMs: 2_000 });
+    await peer.waitFor(2);
+    expect(h.asked[0]?.env.ask).toEqual({ maxTokens: 64, maxContextBytes: 1_048_576, timeoutMs: 2_000 });
+    expect(h.asked[0]?.timeoutMs).toBe(2_000);
+    expect(peer.frames[1]).toEqual({ t: "reply", id: "q1", ok: true, text: "answer" });
+
+    h.askResult = { ok: false, code: "consent_denied" };
+    peer.write({ t: "ask", to: "rea", text: "why?" });
+    await peer.waitFor(3);
+    expect(h.asked[1]?.env.ask).toEqual({ maxTokens: 4_096, maxContextBytes: 1_048_576, timeoutMs: 120_000 });
+    expect(peer.frames[2]).toMatchObject({ t: "reply", ok: false, code: "consent_denied" });
+
+    h.askError = new PeerBusError("timeout", "no answer");
+    peer.write({ t: "ask", to: "rea", text: "why?" });
+    await peer.waitFor(4);
+    expect(peer.frames[3]).toMatchObject({ t: "reply", ok: false, code: "timeout" });
+  });
+
+  test("inbox returns items, scanned and truncated, and delivered removes them", async () => {
+    const h = await harness();
+    h.mailbox = { items: [envelope("a", "main"), envelope("b"), envelope("c", "worker")], scanned: 7, truncated: true };
+    h.blobs.add("d".repeat(64));
+    h.mailbox.items[0]!.blob = { sha256: "d".repeat(64), size: 1, name: "n" };
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "inbox", id: "i1", limit: 10 });
+    await peer.waitFor(2);
+    expect(peer.frames[1]).toMatchObject({ t: "inbox.items", id: "i1", scanned: 7, truncated: true });
+    const items = (peer.frames[1] as Extract<IpcFrame, { t: "inbox.items" }>).items;
+    expect(items.map((item) => item.envelope.id)).toEqual(["a", "b"]);
+    expect(items[0]?.blobPath).toBe(join(h.root, "blobs", "d".repeat(64)));
+    expect(items[1]?.blobPath).toBeUndefined();
+
+    peer.write({ t: "delivered", ids: ["a", "b"] });
+    while (h.marked.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(h.marked[0]).toEqual({ ids: ["a", "b"], sessionId: "session-main" });
+
+    // The daemon, not the extension, decides who may read what.
+    const sub = await connect(h.path, hello("worker", "sub"));
+    await sub.waitFor(1);
+    sub.write({ t: "inbox", limit: 10 });
+    await sub.waitFor(2);
+    const subItems = (sub.frames[1] as Extract<IpcFrame, { t: "inbox.items" }>).items;
+    expect(subItems.map((item) => item.envelope.id)).toEqual(["c"]);
+  });
+
+  test("status answers any client and reports the live client count", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "status", id: "s1" });
+    await peer.waitFor(2);
+    expect(peer.frames[1]).toEqual({
+      t: "status",
+      id: "s1",
+      self: "luxvtz",
+      peers: ["rea"],
+      mode: "loopback",
+      listen: "127.0.0.1:9737",
+      connections: 2,
+      clients: 1,
+      pid: 99,
+      startedAt: 1_700_000_000_000,
+    });
+    peer.write({ t: "status" });
+    await peer.waitFor(3);
+    expect((peer.frames[2] as Extract<IpcFrame, { t: "status" }>).id).toBeUndefined();
+  });
+
+  test("consent, reply and stop are routed to the daemon", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "consent", id: "c1", allow: true });
+    peer.write({ t: "reply", id: "r1", ok: true, text: "done" });
+    peer.write({ t: "stop", id: "x1" });
+    await peer.waitFor(2);
+    while (h.stops === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(h.consents).toEqual([{ id: "c1", allow: true }]);
+    expect(h.replies).toEqual([{ id: "r1", ok: true, text: "done", code: undefined }]);
+    expect(peer.frames[1]).toEqual({ t: "reply", id: "x1", ok: true });
+
+    const noId = await connect(h.path, hello("main", "main"));
+    await noId.waitFor(1);
+    noId.write({ t: "stop" });
+    await noId.waitFor(2);
+    expect(noId.frames[1]).toMatchObject({ t: "reply", ok: true });
+  });
+
+  test("one envelope reaches exactly one client: the lowest registration sequence", async () => {
+    const h = await harness();
+    const first = await connect(h.path, hello("main", "main"));
+    await first.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+
+    expect(await h.server.pushMail(envelope("m1"))).toBe(true);
+    await first.waitFor(2);
+    expect(first.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+    expect(second.frames).toHaveLength(1);
+
+    expect(await h.server.pushMail(envelope("m2", "main"))).toBe(true);
+    await first.waitFor(3);
+    expect(first.frames[2]).toMatchObject({ t: "mail", envelope: { id: "m2" } });
+    expect(second.frames).toHaveLength(1);
+  });
+
+  test("an addressed envelope goes only to the client with that agent", async () => {
+    const h = await harness();
+    const main = await connect(h.path, hello("main", "main"));
+    await main.waitFor(1);
+    const worker = await connect(h.path, hello("worker", "sub"));
+    await worker.waitFor(1);
+
+    expect(await h.server.pushMail(envelope("m1", "worker"))).toBe(true);
+    await worker.waitFor(2);
+    expect(worker.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+    expect(main.frames).toHaveLength(1);
+
+    expect(await h.server.pushMail(envelope("m2", "nobody"))).toBe(false);
+    expect(main.frames).toHaveLength(1);
+    expect(worker.frames).toHaveLength(2);
+
+    expect(h.server.pushAskIn({ t: "ask.in", id: "a1", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), agent: "worker" })).toBe(true);
+    await worker.waitFor(3);
+    expect(worker.frames[2]).toMatchObject({ t: "ask.in", id: "a1" });
+    expect(h.server.pushAskIn({ t: "ask.in", id: "a2", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), agent: "ghost" })).toBe(false);
+    expect(h.server.pushAskIn({ t: "ask.in", id: "a3", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64) })).toBe(true);
+    await main.waitFor(2);
+    expect(main.frames[1]).toMatchObject({ t: "ask.in", id: "a3" });
+  });
+
+  test("mail is re-queued when the chosen client disconnects before reporting delivered", async () => {
+    const h = await harness();
+    const first = await connect(h.path, hello("main", "main"));
+    await first.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+
+    expect(await h.server.pushMail(envelope("m1"))).toBe(true);
+    await first.waitFor(2);
+    first.socket.destroy();
+    await second.waitFor(2);
+    expect(second.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+
+    // Nothing eligible is left: the envelope goes back to the spool instead of being lost.
+    second.socket.destroy();
+    await until(() => h.server.clients === 0);
+
+    const third = await connect(h.path, hello("main", "main"));
+    await third.waitFor(1);
+    expect(await h.server.pushMail(envelope("m2"))).toBe(true);
+    await third.waitFor(2);
+    third.write({ t: "delivered", ids: ["m2"] });
+    while (h.marked.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    third.socket.destroy();
+    await until(() => h.server.clients === 0);
+    // Delivered mail is not re-queued to a later session.
+    const fourth = await connect(h.path, hello("main", "main"));
+    await fourth.waitFor(1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(fourth.frames).toHaveLength(1);
+  });
+
+  test("pull is honoured only for the primary client", async () => {
+    const h = await harness();
+    h.mailbox = { items: [envelope("a")], scanned: 1, truncated: false };
+    const main = await connect(h.path, hello("main", "main"));
+    await main.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+    const sub = await connect(h.path, hello("worker", "sub"));
+    await sub.waitFor(1);
+
+    second.write({ t: "pull", id: "p1", limit: 5 });
+    await second.waitFor(2);
+    expect(second.frames[1]).toMatchObject({ t: "error", id: "p1", code: "unsupported" });
+
+    sub.write({ t: "pull", id: "p2", limit: 5 });
+    await sub.waitFor(2);
+    expect(sub.frames[1]).toMatchObject({ t: "error", id: "p2", code: "unsupported" });
+
+    main.write({ t: "pull", id: "p3", limit: 5 });
+    await main.waitFor(2);
+    expect(main.frames[1]).toMatchObject({ t: "inbox.items", id: "p3", scanned: 1 });
+
+    // Once the primary leaves, the next main client becomes primary.
+    main.socket.destroy();
+    await until(() => h.server.clients === 2);
+    second.write({ t: "pull", id: "p4", limit: 5 });
+    await second.waitFor(3);
+    expect(second.frames[2]).toMatchObject({ t: "inbox.items", id: "p4" });
+  });
+
+  test("a blob-backed envelope carries the local path only when the blob is present", async () => {
+    const h = await harness();
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    const withBlob = envelope("m1", "main");
+    withBlob.blob = { sha256: "f".repeat(64), size: 2, name: "n" };
+    expect(await h.server.pushMail(withBlob)).toBe(true);
+    await peer.waitFor(2);
+    expect(peer.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+    expect((peer.frames[1] as Extract<IpcFrame, { t: "mail" }>).blobPath).toBeUndefined();
+    h.blobs.add("f".repeat(64));
+    expect(await h.server.pushMail(withBlob)).toBe(true);
+    await peer.waitFor(3);
+    expect(peer.frames[2]).toMatchObject({ t: "mail", blobPath: join(h.root, "blobs", "f".repeat(64)) });
+  });
+
+  test("with no client connected nothing is pushed", async () => {
+    const h = await harness();
+    expect(await h.server.pushMail(envelope("m1"))).toBe(false);
+    expect(
+      h.server.pushAskIn({ t: "ask.in", id: "a1", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64) }),
+    ).toBe(false);
+    expect(h.server.clients).toBe(0);
+  });
+
+  test("closing twice is safe and removes the socket file", async () => {
+    const h = await harness();
+    await h.server.close();
+    await h.server.close();
+    expect(h.server.clients).toBe(0);
+    await expect(stat(h.path)).rejects.toThrow();
+  });
+});
+
+async function waitClosed(peer: Peer): Promise<void> {
+  while (!peer.closed) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+/** Yields to the event loop until the daemon has processed the disconnect. */
+async function until(predicate: () => boolean): Promise<void> {
+  while (!predicate()) await new Promise<void>((resolve) => setImmediate(resolve));
+}
