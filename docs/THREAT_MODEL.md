@@ -405,11 +405,13 @@ believes the peer is gone.
   `secretFingerprint` in `src/daemon/auth.ts` exists only for log correlation and is
   explicitly not an input to authentication. `session.ts`'s `coded()` answers a peer with
   the bare code, and `PeerLink` logs codes rather than frame bytes.
-- **CI scans for leaked credentials.** `tools/check-no-secrets.mjs` fails the build on
-  `tskey-`, `ghp_`/`gho_`/`github_pat_`, a `-----BEGIN` block, or any base64url run of 43
-  characters or more outside `tests/fixtures/` — 43 is the length of a 32-byte base64url
-  token, so the scanner catches a committed pair secret. It reports `path:line` and the
-  pattern name, never the match.
+- **CI scans for leaked credentials.** `tools/check-no-secrets.mjs` fails the build on a
+  Tailscale auth-key prefix, the GitHub personal-access-token prefixes (classic and
+  fine-grained), a PEM private-key header, or any base64url run of 43 characters or more
+  outside `tests/fixtures/` — 43 is the length of a 32-byte base64url token, so the scanner
+  catches a committed pair secret. It reports `path:line` and the pattern name, never the
+  match. (This document names those patterns in words rather than reproducing their
+  literals, so the gate does not flag its own description.)
 - **There is no in-band revocation.** No `peerbus` command revokes a peer, and a frame
   cannot carry a revocation. The only remedy is out-of-band rotation: agree a new pairing
   code on a channel you trust, run `peerbus pair` on one side and `peerbus pair-add <code>`
