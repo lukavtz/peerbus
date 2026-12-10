@@ -89,7 +89,13 @@ export interface ClusterOptions {
   readonly ask?: Readonly<Record<string, PeerConfig["ask"]>>;
   /** Node ids nobody is paired with: they know every other node, but no node knows or holds a key for them. */
   readonly strangers?: readonly string[];
-  /** The outbound retry sleep; the default keeps a full retry cycle under a quarter of a second. */
+  /**
+   * The outbound retry sleep. The default keeps the backoff shape (short waits first, long waits
+   * later) with every wait capped at two seconds, so a full cycle is about twelve seconds instead of
+   * the production 121. A flat, very short wait is not enough: a receiver whose disk is slow spends
+   * two fsyncs storing one envelope, and a sender that gives up inside that window never sees the
+   * ack it was waiting for.
+   */
   readonly sleep?: (ms: number) => Promise<void>;
 }
 
@@ -149,7 +155,7 @@ function envelopeOf(from: string, to: string, env: Partial<Envelope>): Envelope 
  */
 export async function startCluster(options: ClusterOptions = {}): Promise<Cluster> {
   const ids = [...(options.ids ?? ["a", "b"])];
-  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(Math.min(ms, 25)));
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(Math.min(ms, 2_000)));
   const strangers = new Set(options.strangers ?? []);
   const clock = { offset: 0 };
   const roots = new Map<string, string>();
