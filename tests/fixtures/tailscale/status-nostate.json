@@ -1,0 +1,12 @@
+{
+  "Version": "1.104.7",
+  "BackendState": "NoState",
+  "Self": {
+    "ID": "",
+    "HostName": "luxvtz",
+    "DNSName": "",
+    "TailscaleIPs": null,
+    "Online": false
+  },
+  "Peer": {}
+}

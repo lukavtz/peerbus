@@ -1,0 +1,30 @@
+{
+  "Version": "1.104.7",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "nSelfCNTRL",
+    "StableID": "nSelfCNTRL",
+    "HostName": "luxvtz",
+    "DNSName": "luxvtz.tail1234.ts.net.",
+    "TailscaleIPs": ["fd7a:115c:a1e0::1", "100.101.102.103"],
+    "Online": true
+  },
+  "Peer": {
+    "nodekey:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+      "ID": "nReaCNTRL",
+      "StableID": "nReaCNTRL",
+      "HostName": "rea",
+      "DNSName": "rea.tail1234.ts.net.",
+      "TailscaleIPs": ["100.101.102.104", "fd7a:115c:a1e0::2"],
+      "Online": true
+    },
+    "nodekey:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+      "ID": "nNasCNTRL",
+      "StableID": "nNasCNTRL",
+      "HostName": "nas",
+      "DNSName": "nas.tail1234.ts.net.",
+      "TailscaleIPs": ["100.101.102.105"],
+      "Online": false
+    }
+  }
+}
