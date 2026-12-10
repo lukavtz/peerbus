@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Dedup } from "../../../src/daemon/dedup.ts";
@@ -12,9 +12,14 @@ let root = "";
 
 const inboxPath = (): string => join(root, "spool", "inbox.jsonl");
 const deliveredPath = (): string => join(root, "spool", "delivered.jsonl");
+const seenPath = (): string => join(root, "spool", "seen.jsonl");
 
 async function inboxLines(): Promise<string[]> {
   return (await readFile(inboxPath(), "utf8")).split("\n").filter((line) => line.length > 0);
+}
+
+async function seenLines(): Promise<string[]> {
+  return (await readFile(seenPath(), "utf8")).split("\n").filter((line) => line.length > 0);
 }
 
 function envelope(id: string): Envelope {
@@ -31,22 +36,10 @@ async function openSpool(limits?: ConstructorParameters<typeof Spool>[2]): Promi
   return new Spool(root, await openDedup(), limits);
 }
 
-/** Stands in for a concurrent append that claimed the id between the check and the write. */
-class RacingDedup extends Dedup {
-  override has(): boolean {
-    return false;
-  }
-
-  override async append(): Promise<boolean> {
-    return false;
-  }
-}
-
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "peerbus-spool-"));
   await mkdir(join(root, "spool"), { recursive: true });
 });
-
 afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
@@ -72,13 +65,38 @@ describe("Spool", () => {
     expect(scanned).toBe(1);
   });
 
-  test("a concurrent append that wins the id yields a duplicate and no inbox line", async () => {
-    const spool = new Spool(root, new RacingDedup(root));
+  test("three concurrent appends of one envelope store it once", async () => {
+    const spool = await openSpool();
+    const env = envelope("a");
 
-    expect(await spool.append(envelope("a"), 1_000)).toEqual({ duplicate: true });
+    const results = await Promise.all([spool.append(env, 1_000), spool.append(env, 1_000), spool.append(env, 1_000)]);
 
+    expect(results.filter((result) => !result.duplicate)).toHaveLength(1);
+    expect(results.filter((result) => result.duplicate)).toHaveLength(2);
+    expect(await inboxLines()).toHaveLength(1);
+    expect(await seenLines()).toHaveLength(1);
+
+    const fresh = await openSpool();
+    expect(await fresh.undelivered(10)).toEqual({ items: [env], scanned: 1, truncated: false });
+  });
+
+  test("a failed inbox write releases the id so a retry is stored", async () => {
+    const spool = await openSpool();
+    await spool.undelivered(10);
+    await chmod(inboxPath(), 0o400);
+
+    await expect(spool.append(envelope("a"), 1_000)).rejects.toThrow();
+
+    expect(await seenLines()).toEqual([
+      JSON.stringify({ id: "a", kind: "say", receivedAt: 1_000 }),
+      JSON.stringify({ id: "a", released: true }),
+    ]);
     expect(await inboxLines()).toHaveLength(0);
-    expect(await spool.undelivered(10)).toEqual({ items: [], scanned: 0, truncated: false });
+    expect((await openDedup()).has("a")).toBe(false);
+
+    await chmod(inboxPath(), 0o600);
+    expect(await spool.append(envelope("a"), 2_000)).toEqual({ duplicate: false });
+    expect(await inboxLines()).toHaveLength(1);
   });
 
   test("markDelivered removes the envelope from undelivered but keeps it scanned", async () => {

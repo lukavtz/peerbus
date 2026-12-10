@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Dedup } from "../../../src/daemon/dedup.ts";
+import { Dedup, appendDurable } from "../../../src/daemon/dedup.ts";
 
 let root = "";
 
@@ -41,6 +41,50 @@ describe("Dedup", () => {
 
     expect(await seenLines()).toHaveLength(1);
     expect(dedup.size).toBe(1);
+  });
+
+  test("three concurrent appends of one id write one line", async () => {
+    const dedup = new Dedup(root);
+
+    const results = await Promise.all([
+      dedup.append("same-id", "say", 1_000),
+      dedup.append("same-id", "say", 1_000),
+      dedup.append("same-id", "say", 1_000),
+    ]);
+
+    expect(results.filter((stored) => stored)).toHaveLength(1);
+    expect(results.filter((stored) => !stored)).toHaveLength(2);
+    expect(await seenLines()).toEqual([JSON.stringify({ id: "same-id", kind: "say", receivedAt: 1_000 })]);
+    expect(dedup.size).toBe(1);
+  });
+
+  test("a rejected durable write releases the reservation", async () => {
+    const dedup = new Dedup(root, {
+      write: () => Promise.reject(new Error("disk")),
+    });
+
+    await expect(dedup.append("a", "say", 1_000)).rejects.toThrow("disk");
+    expect(dedup.has("a")).toBe(false);
+
+    const healed = new Dedup(root);
+    expect(await healed.append("a", "say", 2_000)).toBe(true);
+    expect(await seenLines()).toEqual([JSON.stringify({ id: "a", kind: "say", receivedAt: 2_000 })]);
+  });
+
+  test("the id is fsynced before append resolves", async () => {
+    let durable = false;
+    const dedup = new Dedup(root, {
+      write: async (path, data) => {
+        await appendDurable(path, data);
+        durable = true;
+      },
+    });
+
+    const pending = dedup.append("a", "say", 1_000);
+    expect(durable).toBe(false);
+    await pending;
+    expect(durable).toBe(true);
+    expect(await seenLines()).toHaveLength(1);
   });
 
   test("a fresh instance recovers ids from disk", async () => {

@@ -65,15 +65,22 @@ export class Spool {
   }
 
   async append(env: Envelope, nowMs: number): Promise<{ duplicate: boolean }> {
-    const entries = await this.#index();
     if (this.#dedup.has(env.id)) return { duplicate: true };
+    const entries = await this.#index();
     let unread = 0;
     for (const entry of entries) if (!entry.delivered) unread += 1;
     if (unread >= this.#maxUndelivered || (await this.#dirBytes()) > this.#maxBytes) {
       throw new PeerBusError("spool_full");
     }
+    // Dedup.append claims the id synchronously, so a concurrent append of the same id loses here.
     if (!(await this.#dedup.append(env.id, env.kind, nowMs))) return { duplicate: true };
-    await appendDurable(this.#inbox, `${JSON.stringify({ id: env.id, receivedAt: nowMs, envelope: env })}\n`);
+    try {
+      await appendDurable(this.#inbox, `${JSON.stringify({ id: env.id, receivedAt: nowMs, envelope: env })}\n`);
+    } catch (error) {
+      // Nothing reached inbox.jsonl, so a retry of this id must be stored instead of acked as a duplicate.
+      await this.#dedup.forget(env.id);
+      throw error;
+    }
     const entry: Entry = { id: env.id, receivedAt: nowMs, envelope: env, delivered: false };
     entries.push(entry);
     this.#byId.set(entry.id, entry);
