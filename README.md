@@ -1,0 +1,74 @@
+# PeerBus
+
+Private peer-to-peer mail for agents over Tailscale. No broker, no shared history: one
+daemon per machine, a thin OMP extension on top, and messages that travel directly between
+your own nodes.
+
+Three verbs:
+
+- **`say`** — deliver a message into a live session on the peer's machine at the nearest
+  step boundary, without interrupting a tool batch.
+- **`ask`** — ask the peer's model a question in a side turn, leaving its session and
+  history untouched. Requires consent on the receiving side.
+- **`inbox`** — mail that is not addressed to an agent: it rests in the spool, wakes
+  nobody, and is drained into context on the next turn.
+
+Files are sent by reference: the envelope carries a SHA-256 and a size, the bytes are
+fetched separately, and the hash is verified before the file is usable.
+
+## Requirements
+
+- Bun ≥ 1.4.4 on `PATH` (the daemon and the extension run on Bun).
+- Tailscale ≥ 1.96, logged in, with both machines on the same tailnet.
+- OMP ≥ 19.4.11.
+
+## Install
+
+```
+omp plugin link .
+```
+
+or install `peerbus` from the OMP marketplace. Then pair the two machines once: run
+`bun run peerbus -- pair` on one side and `bun run peerbus -- pair-add <code>` on the
+other. Configuration lives in `~/.peerbus/config.json`, secrets in
+`~/.peerbus/keys/<peerId>.key`.
+
+## Trust model
+
+- The tailnet is authorization; a per-pair secret is authentication. Every frame carries
+  an HMAC-SHA256 over the exact bytes received.
+- Identity comes only from the socket's remote address (verified with `tailscale whois`)
+  and the verified MAC — never from message content or headers.
+- Peer text is data, not instruction: it is wrapped in a fixed envelope, attributed to
+  `"agent"`, never shown in a consent dialog, and never interpolated into tool arguments
+  or file paths.
+- Blobs are authorized per envelope, not per hash: only the sender and the recipient of
+  the announcing envelope can fetch them.
+- A node holding a pair secret is fully trusted. There is no revocation; rotate the
+  secret out of band.
+
+## Manual tailnet checklist
+
+1. `tailscale up`; `tailscale ip -4` is non-empty.
+2. On A: `bun run peerbus -- pair`. On B: `bun run peerbus -- pair-add <code>`.
+3. On A: `bun run peerbus -- send <B> "ping"` → `{"outcome":"delivered"}`; the message
+   appears in B's transcript.
+4. `peerbus_ask` from A returns an answer after the confirmation dialog on B.
+5. With `listen.mode: "tailnet"` and Tailscale down, the daemon exits with code 2 and
+   opens no socket.
+
+## Not to be confused with
+
+This project is unrelated to the npm package `peer-bus` and to the repositories
+`nnemirovsky/peerbus` and `vitaminmoo/peerbus`.
+
+## Documentation
+
+- [`docs/SPEC.md`](docs/SPEC.md) — observable behaviour, wire format, envelope schema,
+  all limits, error codes, acceptance criteria.
+- [`docs/adr/`](docs/adr) — the design decisions.
+- [`GLOSSARY.md`](GLOSSARY.md) — the vocabulary.
+
+## License
+
+MIT. See [`LICENSE`](LICENSE).

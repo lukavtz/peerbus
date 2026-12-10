@@ -1,0 +1,10 @@
+node_modules/
+coverage/
+.metrics/
+*.log
+.env
+.env.*
+keys/
+**/*.key
+dist/
+*.tsbuildinfo

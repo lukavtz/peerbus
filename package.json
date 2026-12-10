@@ -1,0 +1,28 @@
+{
+  "name": "peerbus",
+  "version": "0.1.0",
+  "description": "Private peer-to-peer mail for agents over Tailscale: say, ask, inbox.",
+  "type": "module",
+  "license": "MIT",
+  "author": "lukavtz",
+  "repository": { "type": "git", "url": "git+https://github.com/lukavtz/peerbus.git" },
+  "keywords": ["omp", "pi-package", "agents", "tailscale", "peer-to-peer", "messaging"],
+  "omp": {
+    "description": "Private peer-to-peer mail for agents over Tailscale.",
+    "extensions": ["./src/extension/index.ts"]
+  },
+  "files": ["src", "docs", "README.md", "LICENSE", "GLOSSARY.md"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "coverage": "bun test --coverage --coverage-reporter=lcov && node tools/check-coverage.mjs",
+    "verify": "bun run typecheck && bun run coverage && node tools/check-no-secrets.mjs && node tools/check-no-runtime-deps.mjs",
+    "peerbus": "bun src/daemon/main.ts"
+  },
+  "devDependencies": {
+    "@oh-my-pi/pi-coding-agent": "19.4.11",
+    "@types/bun": "1.4.5",
+    "fast-check": "4.11.0",
+    "typescript": "5.9.3"
+  }
+}
