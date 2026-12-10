@@ -10,8 +10,13 @@ import { encodeIpcFrame, IpcReader, parseFrame, type DaemonFrame, type IpcFrame,
 import { probeBinary, RpcClient } from "./helpers/rpc.ts";
 
 const TOKEN = "peerbus-e2e-token";
-const TEST_TIMEOUT_MS = 30_000;
+const TEST_TIMEOUT_MS = 120_000;
 const WAIT_MS = 20_000;
+/**
+ * The wake turn fails against the closed port only after the provider's own connect retries
+ * (~32 s on 19.4.11), and OMP's `agent_end` drain follows. Measured, not guessed.
+ */
+const TURN_MS = 90_000;
 
 /**
  * Probed once at module load: `bun test --coverage` collects this file on runners without `omp`,
@@ -27,6 +32,14 @@ const INBOX_ITEM: MailItem = {
 const SAY_ITEM: MailItem = {
   envelope: { id: "e2e-say-1", kind: "say", from: "luxvtz", to: "rea", hop: 0, agent: "main", text: "say body from a peer" },
 };
+
+/**
+ * OMP retries a failed provider request ten times, which would stretch the failing wake turn
+ * past any reasonable deadline. One attempt is enough: the turn still starts and still fails.
+ */
+const OVERLAY_YML = `retry:
+  enabled: false
+`;
 
 /**
  * The model the extension's wake-up turn would use: an endpoint on a closed local port, so no
@@ -90,6 +103,7 @@ async function scriptedDaemon(): Promise<ScriptedDaemon> {
 
   const received: IpcFrame[] = [];
   const sockets: Socket[] = [];
+  const delivered = new Set<string>();
   const waiters: { predicate: (frame: IpcFrame) => boolean; settle: () => void }[] = [];
   const server: Server = createServer((socket) => {
     sockets.push(socket);
@@ -102,11 +116,19 @@ async function scriptedDaemon(): Promise<ScriptedDaemon> {
           if (waiter.predicate(frame)) waiter.settle();
           else waiters.push(waiter);
         }
+        if (frame.t === "delivered") for (const id of frame.ids) delivered.add(id);
         if (frame.t === "hello") {
           socket.write(encodeIpcFrame({ t: "welcome", self: "rea", peers: ["luxvtz"], mode: "loopback" }));
         } else if (frame.t === "pull") {
+          // The real daemon never re-serves an envelope a session already reported `delivered`;
+          // re-serving it here would wake the session forever and never settle.
+          const answer: Extract<DaemonFrame, { t: "inbox.items" }> = {
+            t: "inbox.items",
+            items: [INBOX_ITEM, SAY_ITEM].filter((item) => !delivered.has(item.envelope.id)),
+            scanned: 2,
+            truncated: false,
+          };
           // The request id is echoed only when the session sent one.
-          const answer: Extract<DaemonFrame, { t: "inbox.items" }> = { t: "inbox.items", items: [INBOX_ITEM, SAY_ITEM], scanned: 2, truncated: false };
           if (frame.id !== undefined) answer.id = frame.id;
           socket.write(encodeIpcFrame(answer));
         }
@@ -159,11 +181,24 @@ async function boot(daemon: ScriptedDaemon, binary: string): Promise<{ client: R
   const agentDir = await mkdtemp(join(tmpdir(), "peerbus-e2e-agent-"));
   roots.push(cwd, agentDir);
   await writeFile(join(agentDir, "models.yml"), OFFLINE_MODELS_YML);
+  const overlay = join(agentDir, "overlay.yml");
+  await writeFile(overlay, OVERLAY_YML);
 
   const client = new RpcClient(binary, {
     cwd,
     extension: resolve(import.meta.dir, "../../src/extension/index.ts"),
-    args: ["--no-session", "--no-extensions", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--model", "peerbus-e2e/offline"],
+    args: [
+      "--no-session",
+      "--no-extensions",
+      "--no-skills",
+      "--no-rules",
+      "--no-context-files",
+      "--no-lsp",
+      "--model",
+      "peerbus-e2e/offline",
+      "--config",
+      overlay,
+    ],
     env: { PEERBUS_HOME: daemon.root, PI_CODING_AGENT_DIR: agentDir },
   });
   clients.push(client);
@@ -172,6 +207,10 @@ async function boot(daemon: ScriptedDaemon, binary: string): Promise<{ client: R
   } catch (error) {
     return { blocked: `omp --mode rpc never wrote the ready frame: ${error instanceof Error ? error.message : String(error)} stderr=${client.stderr.trim()}` };
   }
+  // A rejected `models.yml` or `--model` prints here and would leave the session on another
+  // model, so it is reported rather than let the scenario pass on a fallback.
+  const complained = client.stderr.match(/models\.yml|validation failed|Model "[^"]*" not found|Set an API key/i);
+  if (complained !== null) return { blocked: `omp rejected the offline model setup: ${client.stderr.trim()}` };
   return { client };
 }
 
@@ -213,7 +252,7 @@ describe("PeerBus end to end through the omp binary", () => {
   });
 
   test.skipIf(BINARY.reason !== undefined)(
-    "an inbox and a say envelope reach the session entries and are acknowledged",
+    "an inbox and a say envelope reach the session entries, wake a turn, and are acknowledged",
     async () => {
       const daemon = await scriptedDaemon();
       const started = await boot(daemon, BINARY.path ?? "");
@@ -224,9 +263,25 @@ describe("PeerBus end to end through the omp binary", () => {
       }
       const { client } = started;
 
-      // Both envelopes are acknowledged before the entries are read; no order or count is pinned.
+      // The flag and the `models.yml` schema parsed: the session is on the offline model, not a
+      // fallback. Without this, the whole scenario could pass against the developer's own model.
+      const model = await client.state(WAIT_MS);
+      expect(model.provider).toBe("peerbus-e2e");
+      expect(model.modelId).toBe("offline");
+      expect(client.frames.some((frame) => frame["type"] === "ready")).toBe(true);
+
+      // Both envelopes are acknowledged; no order or count is pinned.
       await daemon.waitFor((frame) => frame.t === "delivered" && frame.ids.includes("e2e-inbox-1"), WAIT_MS);
       await daemon.waitFor((frame) => frame.t === "delivered" && frame.ids.includes("e2e-say-1"), WAIT_MS);
+
+      // The `say` wake path is the thing under test: `deliverAs: "aside"` must start a turn.
+      await client.waitFor((frame) => frame["type"] === "turn_start" || frame["type"] === "agent_start", WAIT_MS);
+      expect(client.count("turn_start", "agent_start")).toBeGreaterThanOrEqual(1);
+
+      // Wait for the failing turn to end and the session to come back to idle, so the entries
+      // below are not read against a session that is still writing.
+      await client.waitFor((frame) => frame["type"] === "turn_end" || frame["type"] === "agent_end", TURN_MS);
+      await client.settled(TURN_MS);
 
       const entries = await client.entries(WAIT_MS);
       const mail = entries.filter((entry) => entry["type"] === "custom_message" && entry["customType"] === "peerbus.mail");
@@ -248,15 +303,21 @@ describe("PeerBus end to end through the omp binary", () => {
       expect(types.has("delivered")).toBe(true);
       expect(daemon.received[0]).toMatchObject({ t: "hello", token: TOKEN, agent: "main", kind: "main", pid: expect.any(Number) });
 
-      // No provider answered: every turn the session started reports zero tokens.
-      const turns = client.frames.filter((frame) => frame["type"] === "turn_end" || frame["type"] === "agent_end");
+      // No provider answered: every turn reports zero tokens, and the error is the closed port.
+      const turns = client.frames.filter((frame) => frame["type"] === "turn_end");
+      expect(turns.length).toBeGreaterThanOrEqual(1);
       for (const turn of turns) {
-        const message = (turn["message"] ?? (Array.isArray(turn["messages"]) ? turn["messages"][0] : undefined)) as
-          | { usage?: { totalTokens?: number }; errorMessage?: string }
-          | undefined;
+        const message = turn["message"] as { usage?: { totalTokens?: number }; errorMessage?: string; stopReason?: string } | undefined;
         expect(message?.usage?.totalTokens ?? 0).toBe(0);
-        console.warn(`[peerbus e2e] turn ended without a provider answer: ${message?.errorMessage ?? "no error"}`);
+        console.warn(`[peerbus e2e] turn ended without a provider answer: stopReason=${message?.stopReason} error=${message?.errorMessage ?? "none"}`);
       }
+
+      // An extension that threw inside the wake path must fail here, not be papered over.
+      const extensionErrors = client.frames.filter(
+        (frame) => frame["type"] === "extension_error" || (frame["type"] === "notice" && frame["level"] === "error"),
+      );
+      expect(extensionErrors).toEqual([]);
+      expect(entries.filter((entry) => entry["type"] === "error")).toEqual([]);
 
       // The process is gone before the assertions end, so nothing outlives the test.
       await client.close();

@@ -26,6 +26,8 @@ export interface RpcOptions {
   args?: readonly string[];
   /** Extra environment entries; `PI_NO_TITLE` is always set. */
   env?: Readonly<Record<string, string>>;
+  /** Clock used by the bounded waits; injected so a test can drive them without wall time. */
+  nowMs?: () => number;
 }
 
 export interface BinaryProbe {
@@ -35,6 +37,10 @@ export interface BinaryProbe {
 }
 
 const RESPONSE = "response";
+/** How often a bounded wait re-reads the parsed frame buffer. */
+const POLL_MS = 25;
+/** Per-command budget inside `settled`; the outer deadline is what bounds the wait. */
+const WAIT_MS = 5_000;
 
 /**
  * Resolves `omp` and proves it executes. A binary that is present but cannot run is reported
@@ -54,13 +60,14 @@ export class RpcClient {
   readonly #child: ChildProcessWithoutNullStreams;
   readonly #frames: RpcFrame[] = [];
   readonly #responses = new Map<string, (frame: RpcFrame) => void>();
-  readonly #waiters: { predicate: (frame: RpcFrame) => boolean; settle: () => void }[] = [];
   readonly #stderr: string[] = [];
+  readonly #nowMs: () => number;
   #pending = "";
   #nextId = 0;
   #exited = false;
 
   constructor(binary: string, options: RpcOptions) {
+    this.#nowMs = options.nowMs ?? Date.now;
     this.#child = spawn(
       binary,
       ["--mode", "rpc", "--no-ui", "--extension", options.extension, ...(options.args ?? [])],
@@ -77,7 +84,6 @@ export class RpcClient {
     this.#child.stderr.on("data", (chunk: string) => this.#stderr.push(chunk));
     this.#child.on("exit", () => {
       this.#exited = true;
-      for (const waiter of this.#waiters.splice(0)) waiter.settle();
     });
   }
 
@@ -103,27 +109,26 @@ export class RpcClient {
     return this.#frames.filter((frame) => frame["type"] !== "ready" && frame["type"] !== "available_commands_update");
   }
 
-  /** Resolves when a frame satisfies `predicate`; the deadline is wall-clock and reports what it saw. */
-  waitFor(predicate: (frame: RpcFrame) => boolean, timeoutMs: number): Promise<RpcFrame> {
-    const seen = this.#frames.find(predicate);
-    if (seen !== undefined) return Promise.resolve(seen);
-    const { promise, resolve, reject } = Promise.withResolvers<RpcFrame>();
-    const waiter = {
-      predicate,
-      settle: (): void => {
-        clearTimeout(timer);
-        const found = this.#frames.find(predicate);
-        if (found === undefined) reject(new Error(`rpc wait timed out after ${timeoutMs} ms: ${this.#describe()}`));
-        else resolve(found);
-      },
-    };
-    const timer = setTimeout(() => {
-      const index = this.#waiters.indexOf(waiter);
-      if (index >= 0) this.#waiters.splice(index, 1);
-      waiter.settle();
-    }, timeoutMs);
-    this.#waiters.push(waiter);
-    return promise;
+  /** Counts the frames whose `type` is in `types`. */
+  count(...types: string[]): number {
+    return this.#frames.filter((frame) => types.includes(frame["type"])).length;
+  }
+
+  /**
+   * Resolves when a frame satisfies `predicate`; the deadline is wall-clock and reports what it
+   * saw. Polling the frame buffer is enough here: stdout is already parsed, and the process may
+   * be dead by the time the deadline fires, so a registered waiter would have nothing to await.
+   */
+  async waitFor(predicate: (frame: RpcFrame) => boolean, timeoutMs: number): Promise<RpcFrame> {
+    const deadline = this.#nowMs() + timeoutMs;
+    for (;;) {
+      const seen = this.#frames.find(predicate);
+      if (seen !== undefined) return seen;
+      if (this.#exited || this.#nowMs() >= deadline) {
+        throw new Error(`rpc wait timed out after ${timeoutMs} ms: ${this.#describe()}`);
+      }
+      await Bun.sleep(POLL_MS);
+    }
   }
 
   /** Sends a command and resolves with its response frame; `timeoutMs` bounds the wait. */
@@ -148,6 +153,37 @@ export class RpcClient {
     const data = answer["data"] as { entries?: unknown } | undefined;
     if (!Array.isArray(data?.entries)) throw new Error(`get_entries returned no entries: ${JSON.stringify(answer)}`);
     return data.entries as Record<string, unknown>[];
+  }
+
+  /** `get_state`: the live model and whether the session is still busy. */
+  async state(timeoutMs: number): Promise<{ provider: string; modelId: string; isSettled: boolean }> {
+    const answer = await this.send({ type: "get_state" }, timeoutMs);
+    const data = answer["data"] as { model?: { provider?: unknown; id?: unknown }; isSettled?: unknown } | undefined;
+    return {
+      provider: String(data?.model?.provider),
+      modelId: String(data?.model?.id),
+      isSettled: data?.isSettled === true,
+    };
+  }
+
+  /**
+   * Resolves once the session is idle: no run is live, nothing is queued, nothing is pending.
+   * Bounded by `timeoutMs`, and reports the frame list when the session never settles.
+   */
+  async settled(timeoutMs: number): Promise<void> {
+    const deadline = this.#nowMs() + timeoutMs;
+    for (;;) {
+      if (!this.#exited && this.#nowMs() < deadline) {
+        try {
+          if ((await this.state(WAIT_MS)).isSettled) return;
+        } catch {
+          // a command that times out is not a settled session; the outer deadline decides
+        }
+      } else {
+        throw new Error(`session never settled within ${timeoutMs} ms: ${this.#describe()}`);
+      }
+      await Bun.sleep(POLL_MS);
+    }
   }
 
   /** Ends stdin, waits for the process, then destroys every pipe; safe to call twice. */
@@ -194,10 +230,6 @@ export class RpcClient {
           this.#responses.delete(id);
           pending(frame);
         }
-      }
-      for (const waiter of this.#waiters.splice(0)) {
-        if (waiter.predicate(frame)) waiter.settle();
-        else this.#waiters.push(waiter);
       }
     }
   }
