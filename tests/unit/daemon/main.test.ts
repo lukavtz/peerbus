@@ -22,6 +22,8 @@ import { IpcClient } from "../../../src/shared/ipc-client.ts";
 import type { TransportHooks } from "../../../src/daemon/main.ts";
 import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
 
+const UNTIL_TIMEOUT_MS = 5_000;
+
 const roots: string[] = [];
 const stops: Array<() => Promise<void>> = [];
 const servers: Server[] = [];
@@ -65,12 +67,17 @@ async function fakeIpc(root: string, answer: (frame: IpcFrame) => DaemonFrame): 
 }
 
 /** Yields to the event loop until the daemon has finished an asynchronous shutdown. */
-async function eventually(predicate: () => Promise<boolean>): Promise<void> {
-  for (let turn = 0; turn < 500; turn++) {
-    if (await predicate()) return;
+async function eventually(predicate: () => Promise<boolean>, describe = "the daemon settled"): Promise<void> {
+  const deadline = Date.now() + UNTIL_TIMEOUT_MS;
+  while (!(await predicate())) {
+    if (Date.now() > deadline) throw new Error(`until: condition not met after ${UNTIL_TIMEOUT_MS}ms — ${describe}`);
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
-  throw new Error("condition never became true");
+}
+
+/** The same bounded wait for a plain condition; no unbounded spin remains in this file. */
+async function until(predicate: () => boolean, describe: string): Promise<void> {
+  await eventually(async () => predicate(), describe);
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -683,7 +690,7 @@ describe("startDaemon and the IPC commands", () => {
 
     const env: Envelope = { id: "m1", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0, text: "hi" };
     expect(await deliver?.(env)).toBe(true);
-    while (pushed.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    await until(() => pushed.length > 0, "the envelope was pushed to the session");
     expect(pushed[0]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
 
     lines.length = 0;
@@ -703,7 +710,7 @@ describe("startDaemon and the IPC commands", () => {
     client.send({ t: "consent", id: "gone", allow: true });
     client.send({ t: "reply", id: "gone", ok: true, text: "x" });
     client.send({ t: "reply", id: "gone", ok: false });
-    while (logs.length < 3) await new Promise<void>((resolve) => setImmediate(resolve));
+    await until(() => logs.length >= 3, "the daemon logged both refused frames");
     expect(logs).toContain("warn: consent answer refused for gone");
     expect(logs).toContain("warn: reply refused for gone");
     client.close();
@@ -770,7 +777,7 @@ describe("startDaemon and the IPC commands", () => {
 
     lines.length = 0;
     expect(await run(["stop"], d)).toBe(0);
-    while (!stopped) await new Promise<void>((resolve) => setImmediate(resolve));
+    await until(() => stopped, "the daemon reported its shutdown");
     await expect(stat(join(root, "run", "daemon.lock"))).rejects.toThrow();
   });
 

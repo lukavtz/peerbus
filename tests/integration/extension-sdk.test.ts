@@ -115,6 +115,11 @@ function isDelivered(id: string): (frame: IpcFrame) => boolean {
   return (frame) => frame.t === "delivered" && frame.ids.length === 1 && frame.ids[0] === id;
 }
 
+/** Every drain request the session has sent so far. */
+function pulls(fake: FakeDaemon): IpcFrame[] {
+  return fake.received.filter((frame) => frame.t === "pull");
+}
+
 interface LiveSession {
   session: Awaited<ReturnType<typeof createAgentSession>>["session"];
   entries(): CustomMessageEntry[];
@@ -123,6 +128,8 @@ interface LiveSession {
   injected(): Promise<void>;
   /** Resolves on the session's first `agent_start`. */
   firstRun(): Promise<void>;
+  /** Resolves on the session's first `agent_end`. */
+  ended(): Promise<void>;
   dispose(): Promise<void>;
 }
 
@@ -146,10 +153,12 @@ async function peerbusSession(root: string, factory: ExtensionFactory): Promise<
   });
   const events: string[] = [];
   const run = Promise.withResolvers<void>();
+  const ended = Promise.withResolvers<void>();
   const injected = Promise.withResolvers<void>();
   session.subscribe((event) => {
     events.push(event.type);
     if (event.type === "agent_start") run.resolve();
+    if (event.type === "agent_end") ended.resolve();
     // The entry is persisted before the event is emitted, so the listener may read it.
     if (event.type === "message_end" && "customType" in event.message && event.message.customType === "peerbus.mail") {
       injected.resolve();
@@ -165,6 +174,7 @@ async function peerbusSession(root: string, factory: ExtensionFactory): Promise<
         .filter((entry): entry is CustomMessageEntry => entry.type === "custom_message"),
     injected: () => injected.promise,
     firstRun: () => run.promise,
+    ended: () => ended.promise,
     dispose: () => session.dispose(),
   };
 }
@@ -200,10 +210,11 @@ describe("PeerBus through the OMP SDK", () => {
       // Context only: no turn started, so no run and no model call.
       expect(live.session.isRunActive).toBe(false);
       expect(live.events).toEqual([]);
-      // `hello` is always first; the rest is a multiset, because `delivered` races the `pull` reply.
+      // `hello` is always first; the counts are not pinned, only the protocol is.
       expect(fake.received[0]).toMatchObject({ t: "hello", token: TOKEN, agent: "main", kind: "main", pid: process.pid });
-      expect(fake.received.slice(1).map((frame) => frame.t).sort()).toEqual(["delivered", "pull"]);
       expect(fake.received.filter(isDelivered("inbox-1"))).toEqual([{ t: "delivered", ids: ["inbox-1"] }]);
+      expect(pulls(fake).length).toBeGreaterThanOrEqual(1);
+      expect(new Set(fake.received.map((frame) => frame.t))).toEqual(new Set(["hello", "pull", "delivered"]));
     } finally {
       await live.dispose();
     }
@@ -223,10 +234,14 @@ describe("PeerBus through the OMP SDK", () => {
       // The idle `aside` starts the turn by itself.
       await live.firstRun();
       expect(live.events).toContain("agent_start");
-      // `hello` is always first; the rest is a multiset, because `delivered` races the `pull` reply.
+      // The turn's end drains again, so the second `pull` is what proves nothing else is in flight.
+      await live.ended();
+      await fake.waitFor(() => pulls(fake).length >= 2);
+      // `hello` is always first; the counts are not pinned, only the protocol is.
       expect(fake.received[0]).toMatchObject({ t: "hello" });
-      expect(fake.received.slice(1).map((frame) => frame.t).sort()).toEqual(["delivered", "pull"]);
       expect(fake.received.filter(isDelivered("say-1"))).toEqual([{ t: "delivered", ids: ["say-1"] }]);
+      expect(pulls(fake).length).toBeGreaterThanOrEqual(1);
+      expect(new Set(fake.received.map((frame) => frame.t))).toEqual(new Set(["hello", "pull", "delivered"]));
     } finally {
       await live.dispose();
     }

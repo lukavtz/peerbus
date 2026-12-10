@@ -36,6 +36,18 @@ function envelope(over: Partial<Envelope> = {}): Envelope {
 const published = (root: string, sha256: string): string => join(root, "blobs", sha256.slice(0, 2), sha256);
 const tmpDir = (root: string): string => join(root, "blobs", "tmp");
 
+/** Every path under `dir`, relative to it and sorted, so a name planted anywhere in the tree shows up. */
+async function tree(dir: string, prefix = ""): Promise<string[]> {
+  const found: string[] = [];
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const relative = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+    found.push(relative);
+    if (entry.isDirectory()) found.push(...(await tree(join(dir, entry.name), relative)));
+  }
+  // readdir order is filesystem-dependent (NTFS vs ext4), so nothing here compares a raw listing.
+  return found.sort();
+}
+
 let root = "";
 let store!: BlobStore;
 let spool!: Spool;
@@ -77,14 +89,14 @@ describe("blob abuse", () => {
     }
     expect(await code(store.putFile(link))).toBe("blob_unauthorized");
     // The refusal happens before any file is opened, so the store holds nothing at all.
-    expect(await readdir(join(root, "blobs")).catch(() => [])).toEqual([]);
+    expect((await readdir(join(root, "blobs")).catch(() => [])).sort()).toEqual([]);
   });
 
   test("putFile on a directory is refused", async () => {
     const dir = join(root, "dir");
     await mkdir(dir);
     expect(await code(store.putFile(dir))).toBe("blob_unauthorized");
-    expect(await readdir(join(root, "blobs")).catch(() => [])).toEqual([]);
+    expect((await readdir(join(root, "blobs")).catch(() => [])).sort()).toEqual([]);
   });
 
   test("receive refuses a stream longer than the declared size and leaves nothing behind", async () => {
@@ -92,7 +104,7 @@ describe("blob abuse", () => {
     const sha = digest(bytes);
     expect(await code(store.receive(sha, 32, chunksOf(bytes, 8), "alice"))).toBe("blob_too_large");
     expect(await store.has(sha)).toBe(false);
-    expect(await readdir(tmpDir(root))).toEqual([]);
+    expect((await readdir(tmpDir(root))).sort()).toEqual([]);
   });
 
   test("receive refuses a digest mismatch and publishes nothing", async () => {
@@ -102,7 +114,7 @@ describe("blob abuse", () => {
     flipped[0] = flipped[0]! ^ 0xff;
     expect(await code(store.receive(sha, bytes.length, once(flipped), "alice"))).toBe("blob_corrupt");
     expect(await store.has(sha)).toBe(false);
-    expect(await readdir(tmpDir(root))).toEqual([]);
+    expect((await readdir(tmpDir(root))).sort()).toEqual([]);
     // The same digest with the honest bytes is accepted afterwards, so nothing was poisoned.
     expect(await store.receive(sha, bytes.length, once(bytes), "alice")).toBe(published(root, sha));
     expect(await Bun.file(published(root, sha)).bytes()).toEqual(bytes);
@@ -115,7 +127,7 @@ describe("blob abuse", () => {
     const second = Buffer.alloc(6, 2);
     expect(await code(quotaStore.receive(digest(second), second.byteLength, once(second), "alice"))).toBe("blob_quota");
     expect(await quotaStore.has(digest(second))).toBe(false);
-    expect(await readdir(tmpDir(root))).toEqual([]);
+    expect((await readdir(tmpDir(root))).sort()).toEqual([]);
     // Another peer has its own quota.
     expect(await quotaStore.receive(digest(second), second.byteLength, once(second), "bob")).toBe(published(root, digest(second)));
   });
@@ -151,13 +163,24 @@ describe("blob abuse", () => {
     const env = envelope({ id: "e5", from: "alice", to: "bob", blob: { sha256: sha, size: bytes.byteLength, name } });
     await spool.append(env, 1_000);
 
+    // The path is built from the validated digest alone, inside the store.
     const path = store.pathFor(env.blob!.sha256);
     expect(path).toBe(published(root, sha));
-    expect(path.includes(name)).toBe(false);
     expect(path.startsWith(root)).toBe(true);
-    // The bytes land under the digest, and no file named after the peer was created anywhere.
     expect(await Bun.file(path).bytes()).toEqual(bytes);
-    expect(await readdir(root)).toEqual(["blobs", "spool"]);
-    expect(await readdir(join(root, "blobs", sha.slice(0, 2)))).toEqual([sha]);
+    expect((await readdir(join(root, "blobs", sha.slice(0, 2)))).sort()).toEqual([sha]);
+
+    // Nothing anywhere under the root carries the peer's name, a traversal or a path separator of it.
+    const entries = await tree(root);
+    for (const entry of entries) {
+      expect(entry).not.toContain("authorized_keys");
+      expect(entry).not.toContain("..");
+      expect(entry).not.toContain(".ssh");
+      expect(entry).not.toContain(name);
+    }
+    // Every entry is one the store or the spool builds itself: a two-hex prefix, a digest, or a journal.
+    for (const entry of entries) {
+      expect(entry).toMatch(/^(blobs|blobs\/tmp|blobs\/[0-9a-f]{2}|blobs\/[0-9a-f]{2}\/[0-9a-f]{64}|spool|spool\/(inbox|delivered|seen)\.jsonl)$/);
+    }
   });
 });

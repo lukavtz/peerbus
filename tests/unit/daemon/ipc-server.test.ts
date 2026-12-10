@@ -702,6 +702,7 @@ describe("IpcServer", () => {
     await until(
       () => h.server.pendingWrites === 0 && h.server.bufferedBytes === 0,
       "the write queue and the socket buffer drained",
+      () => `pendingWrites=${h.server.pendingWrites}, bufferedBytes=${h.server.bufferedBytes}, received=${received}`,
     );
     expect(h.server.pendingWrites).toBe(0);
     expect(h.server.bufferedBytes).toBe(0);
@@ -751,7 +752,7 @@ describe("IpcServer", () => {
     );
 
     // The session goes silent, so its socket times out while the outbox is still working.
-    await waitClosed(peer, "a frame before hello was refused");
+    await waitClosed(peer, "the idle socket timed out");
     expect(h.server.clients).toBe(0);
 
     // The answer arrives for a socket that is already gone: the write fails and is swallowed.
