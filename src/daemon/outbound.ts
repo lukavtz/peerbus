@@ -65,37 +65,46 @@ interface RawSource {
 }
 
 /**
- * Hands chunks from the link to the store: `push` returns only after the store took the
- * previous chunk, so a slow disk throttles the socket instead of growing the heap.
+ * Hands chunks from the link to the store: `push` returns only after the store took the chunk
+ * it pushed, so a slow disk throttles the socket instead of growing the heap. A push after the
+ * consumer finished resolves too — the short stream is the caller's error to report.
  */
-function rawSource(): RawSource {
-  const pending: Buffer[] = [];
-  const closed = Promise.withResolvers<void>();
-  const signal = { wake: Promise.withResolvers<void>() };
+export function rawSource(): RawSource {
+  const pending: Array<{ chunk: Buffer; taken: PromiseWithResolvers<void> }> = [];
+  /** Settled by `end()` and by the iterator finishing, so neither a blocked push nor a lost consumer can stall the link. */
+  const done = Promise.withResolvers<void>();
+  let wake = Promise.withResolvers<void>();
   let ended = false;
   return {
     chunks: {
       async *[Symbol.asyncIterator]() {
         try {
-          while (pending.length === 0 && !ended) await signal.wake.promise;
-          while (pending.length > 0) {
-            signal.wake = Promise.withResolvers<void>();
-            yield pending.shift()!;
+          for (;;) {
+            if (pending.length === 0) {
+              if (ended) return;
+              wake = Promise.withResolvers<void>();
+              await wake.promise;
+              continue;
+            }
+            const entry = pending.shift()!;
+            entry.taken.resolve();
+            yield entry.chunk;
           }
         } finally {
-          closed.resolve();
+          done.resolve();
         }
       },
     },
     async push(chunk) {
-      const room = signal.wake;
-      pending.push(chunk);
-      room.resolve();
-      await Promise.race([room.promise, closed.promise]);
+      const entry = { chunk, taken: Promise.withResolvers<void>() };
+      pending.push(entry);
+      wake.resolve();
+      await Promise.race([entry.taken.promise, done.promise]);
     },
     end() {
       ended = true;
-      signal.wake.resolve();
+      wake.resolve();
+      done.resolve();
     },
   };
 }

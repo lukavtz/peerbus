@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { deriveKey } from "../../../src/daemon/auth.ts";
 import { BlobStore, type BlobLimits } from "../../../src/daemon/blobs.ts";
 import type { Config } from "../../../src/daemon/config.ts";
-import { createOutbound, type Outbound } from "../../../src/daemon/outbound.ts";
+import { createOutbound, rawSource, type Outbound } from "../../../src/daemon/outbound.ts";
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { decodeFrame, encodeFrame, FrameReader } from "../../../src/protocol/frame.ts";
 import { SEND_BACKOFF_MS } from "../../../src/protocol/limits.ts";
@@ -95,6 +95,17 @@ afterEach(async () => {
 /** One event-loop turn: enough for every microtask a released gate unblocks. */
 function turn(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** Whether a promise already settled, decided by event-loop turns rather than by a clock. */
+async function settled(promise: Promise<unknown>): Promise<boolean> {
+  let done = false;
+  void promise.then(
+    () => (done = true),
+    () => (done = true),
+  );
+  for (let i = 0; i < 5 && !done; i++) await turn();
+  return done;
 }
 
 async function waitFor(predicate: () => boolean, what: string): Promise<void> {
@@ -515,5 +526,55 @@ describe("outbound fetchBlob", () => {
     await out.send(PEER, env, 5_000);
     expect(out.sent("m15")).toEqual(env);
     expect(out.sent("other")).toBeUndefined();
+  });
+});
+
+describe("rawSource", () => {
+  const chunkA = Buffer.from("aaaa");
+  const chunkB = Buffer.from("bbbb");
+
+  test("a chunk pushed after the consumer drained the previous one is still delivered", async () => {
+    const source = rawSource();
+    const iterator = source.chunks[Symbol.asyncIterator]();
+    const first = iterator.next();
+    const pushed = source.push(chunkA);
+    expect(await first).toEqual({ value: chunkA, done: false });
+    await pushed;
+    const second = iterator.next();
+    source.push(chunkB);
+    source.end();
+    expect(await second).toEqual({ value: chunkB, done: false });
+    expect(await iterator.next()).toEqual({ value: undefined, done: true });
+  });
+
+  test("a slow consumer throttles push", async () => {
+    const source = rawSource();
+    const pushed = source.push(chunkA);
+    expect(await settled(pushed)).toBe(false);
+    const first = source.chunks[Symbol.asyncIterator]().next();
+    await pushed;
+    expect(await first).toEqual({ value: chunkA, done: false });
+    source.end();
+  });
+
+  test("the iterator terminates only after end", async () => {
+    const source = rawSource();
+    const iterator = source.chunks[Symbol.asyncIterator]();
+    source.push(chunkA);
+    source.push(chunkB);
+    expect(await iterator.next()).toEqual({ value: chunkA, done: false });
+    expect(await iterator.next()).toEqual({ value: chunkB, done: false });
+    const closing = iterator.next();
+    expect(await settled(closing)).toBe(false);
+    source.end();
+    expect(await closing).toEqual({ value: undefined, done: true });
+  });
+
+  test("end wakes a blocked push", async () => {
+    const source = rawSource();
+    const pushed = source.push(chunkA);
+    expect(await settled(pushed)).toBe(false);
+    source.end();
+    await pushed;
   });
 });
