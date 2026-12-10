@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { IpcClient } from "../../../src/shared/ipc-client.ts";
 import { assertIpcPath, encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
 
 const TOKEN = "test-token-0123456789";
+const UNTIL_TIMEOUT_MS = 5_000;
 
 const roots: string[] = [];
 const fakes: Fake[] = [];
@@ -25,6 +26,8 @@ afterEach(async () => {
 async function tempRoot(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "peerbus-ipc-"));
   roots.push(root);
+  // `IpcServer.start()` creates this directory before listening; a POSIX socket path needs it.
+  await mkdir(join(root, "run"), { recursive: true, mode: 0o700 });
   return root;
 }
 
@@ -43,7 +46,7 @@ interface Fake {
 async function fakeDaemon(onFrame: (frame: IpcFrame, socket: Socket, fake: Fake) => void): Promise<Fake> {
   const root = await tempRoot();
   const path = ipcPathFor(root, process.platform, "test");
-  const state = { frames: 0, wanted: 0, notify: (): void => {} };
+  const state = { frames: 0 };
   const fake: Fake = {
     path,
     server: undefined as unknown as Server,
@@ -52,8 +55,13 @@ async function fakeDaemon(onFrame: (frame: IpcFrame, socket: Socket, fake: Fake)
     send: (socket, frame) => socket.write(encodeIpcFrame(frame)),
     raw: (socket, data) => socket.write(data),
     waitFor: async (count) => {
-      state.wanted = count;
-      while (state.frames < count) await new Promise<void>((resolve) => (state.notify = resolve));
+      const deadline = Date.now() + UNTIL_TIMEOUT_MS;
+      while (state.frames < count) {
+        if (Date.now() > deadline) {
+          throw new Error(`until: condition not met after ${UNTIL_TIMEOUT_MS}ms — the daemon received ${count} frame(s) (received=${state.frames})`);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     },
   };
   const server = createServer((socket) => {
@@ -67,7 +75,6 @@ async function fakeDaemon(onFrame: (frame: IpcFrame, socket: Socket, fake: Fake)
         const frame = parseFrame(Buffer.from(line, "utf8"));
         fake.received.push(frame);
         state.frames += 1;
-        state.notify();
         onFrame(frame, socket, fake);
       }
     });

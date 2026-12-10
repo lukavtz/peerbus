@@ -11,6 +11,7 @@ import { IPC_MAX_FRAME_BYTES } from "../../../src/protocol/limits.ts";
 import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
 
 const TOKEN = generateIpcToken();
+const UNTIL_TIMEOUT_MS = 5_000;
 
 interface Harness {
   server: IpcServer;
@@ -166,7 +167,7 @@ afterEach(() => {
 
 async function connect(path: string, hello: IpcFrame | string): Promise<Peer> {
   const socket = createConnection(path);
-  const state = { frames: 0, wanted: 0, notify: (): void => {} };
+  const state = { frames: 0 };
   const peer: Peer = {
     socket,
     frames: [],
@@ -174,8 +175,11 @@ async function connect(path: string, hello: IpcFrame | string): Promise<Peer> {
     write: (frame) => socket.write(encodeIpcFrame(frame)),
     raw: (data) => socket.write(data),
     waitFor: async (count) => {
-      state.wanted = count;
-      while (state.frames < count) await new Promise<void>((resolve) => (state.notify = resolve));
+      await until(
+        () => state.frames >= count,
+        `the session received ${count} frame(s)`,
+        () => `received=${state.frames}, tags=${peer.frames.map((frame) => frame.t).join(",")}`,
+      );
     },
   };
   peers.push(peer);
@@ -187,7 +191,6 @@ async function connect(path: string, hello: IpcFrame | string): Promise<Peer> {
       buffered = buffered.slice(nl + 1);
       peer.frames.push(parseFrame(Buffer.from(line, "utf8")));
       state.frames += 1;
-      state.notify();
     }
   });
   socket.on("close", () => {
@@ -241,7 +244,7 @@ describe("IpcServer", () => {
     const peer = await connect(h.path, hello("main", "main", `${TOKEN}x`));
     await peer.waitFor(1);
     expect(peer.frames[0]).toEqual({ t: "hello", ok: false, close: true });
-    await waitClosed(peer);
+    await waitClosed(peer, "the bad token was half-closed");
     expect(h.server.clients).toBe(0);
 
     const short = await connect(h.path, hello("main", "main", "short"));
@@ -254,7 +257,7 @@ describe("IpcServer", () => {
     const peer = await connect(h.path, { t: "status" });
     await peer.waitFor(1);
     expect(peer.frames[0]).toMatchObject({ t: "error", code: "bad_frame" });
-    await waitClosed(peer);
+    await waitClosed(peer, "a frame before hello was refused");
 
     const second = await connect(h.path, hello("main", "main"));
     await second.waitFor(1);
@@ -272,19 +275,19 @@ describe("IpcServer", () => {
     const big = await connect(h.path, hello("main", "main"));
     await big.waitFor(1);
     big.raw(`${"x".repeat(IPC_MAX_FRAME_BYTES + 10)}\n`);
-    await waitClosed(big);
+    await waitClosed(big, "the oversized frame closed the socket");
 
     const endless = await connect(h.path, hello("main", "main"));
     await endless.waitFor(1);
     endless.raw("x".repeat(IPC_MAX_FRAME_BYTES + 10));
-    await waitClosed(endless);
+    await waitClosed(endless, "the endless frame closed the socket");
 
     const malformed = await connect(h.path, hello("main", "main"));
     await malformed.waitFor(1);
     malformed.raw('{"t":"say","to":"rea","text":"hi","__proto__":1}\n');
     await malformed.waitFor(2);
     expect(malformed.frames[1]).toMatchObject({ t: "error", code: "bad_frame" });
-    await waitClosed(malformed);
+    await waitClosed(malformed, "the malformed frame closed the socket");
 
     const daemonFrame = await connect(h.path, hello("main", "main"));
     await daemonFrame.waitFor(1);
@@ -361,7 +364,11 @@ describe("IpcServer", () => {
     expect(items[1]?.blobPath).toBeUndefined();
 
     peer.write({ t: "delivered", ids: ["a", "b"] });
-    while (h.marked.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    await until(
+      () => h.marked.length > 0,
+      "the drained mail was marked delivered",
+      () => `marked=${JSON.stringify(h.marked)}`,
+    );
     expect(h.marked[0]).toEqual({ ids: ["a", "b"], sessionId: "session-main" });
 
     // The daemon, not the extension, decides who may read what.
@@ -404,7 +411,11 @@ describe("IpcServer", () => {
     peer.write({ t: "reply", id: "r1", ok: true, text: "done" });
     peer.write({ t: "stop", id: "x1" });
     await peer.waitFor(2);
-    while (h.stops === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    await until(
+      () => h.stops > 0,
+      "the stop frame reached the daemon",
+      () => `stops=${h.stops}`,
+    );
     expect(h.consents).toEqual([{ id: "c1", allow: true }]);
     expect(h.replies).toEqual([{ id: "r1", ok: true, text: "done", code: undefined }]);
     expect(peer.frames[1]).toEqual({ t: "reply", id: "x1", ok: true });
@@ -474,20 +485,30 @@ describe("IpcServer", () => {
 
     // Nothing eligible is left: the envelope goes back to the spool instead of being lost.
     second.socket.destroy();
-    await until(() => h.server.clients === 0);
+    await until(
+      () => h.server.clients === 0,
+      "all sessions dropped",
+    );
 
     const third = await connect(h.path, hello("main", "main"));
     await third.waitFor(1);
     expect(await h.server.pushMail(envelope("m2"))).toBe(true);
     await third.waitFor(2);
     third.write({ t: "delivered", ids: ["m2"] });
-    while (h.marked.length === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    await until(
+      () => h.marked.length > 0,
+      "the pushed envelope was marked delivered",
+      () => `marked=${JSON.stringify(h.marked)}`,
+    );
     third.socket.destroy();
-    await until(() => h.server.clients === 0);
+    await until(
+      () => h.server.clients === 0,
+      "all sessions dropped",
+    );
     // Delivered mail is not re-queued to a later session.
     const fourth = await connect(h.path, hello("main", "main"));
     await fourth.waitFor(1);
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await tick();
     expect(fourth.frames).toHaveLength(1);
   });
 
@@ -515,7 +536,10 @@ describe("IpcServer", () => {
 
     // Once the primary leaves, the next main client becomes primary.
     main.socket.destroy();
-    await until(() => h.server.clients === 2);
+    await until(
+      () => h.server.clients === 2,
+      "the primary session dropped",
+    );
     second.write({ t: "pull", id: "p4", limit: 5 });
     await second.waitFor(3);
     expect(second.frames[2]).toMatchObject({ t: "inbox.items", id: "p4" });
@@ -547,7 +571,10 @@ describe("IpcServer", () => {
 
     // A session that was never given the mail cannot swallow it.
     sub.write({ t: "delivered", ids: ["a"] });
-    await until(() => h.logs.includes("ipc delivered refused: id not handed to this session"));
+    await until(
+      () => h.logs.includes("ipc delivered refused: id not handed to this session"),
+      "a foreign `delivered` was refused",
+    );
     expect(h.marked).toHaveLength(0);
 
     main.write({ t: "inbox", limit: 10 });
@@ -557,7 +584,10 @@ describe("IpcServer", () => {
 
     // Exactly the ids it was given, and not one more.
     main.write({ t: "delivered", ids: ["a", "never-handed"] });
-    await until(() => h.marked.length === 1);
+    await until(
+      () => h.marked.length === 1,
+      "the envelope was marked delivered",
+    );
     expect(h.marked[0]).toEqual({ ids: ["a"], sessionId: "session-main" });
 
     // What it did not confirm is still undelivered and comes back on the next drain.
@@ -578,11 +608,17 @@ describe("IpcServer", () => {
     await first.waitFor(2);
 
     second.write({ t: "delivered", ids: ["m1"] });
-    await until(() => h.logs.includes("ipc delivered refused: id not handed to this session"));
+    await until(
+      () => h.logs.includes("ipc delivered refused: id not handed to this session"),
+      "a foreign `delivered` was refused",
+    );
     expect(h.marked).toHaveLength(0);
 
     first.write({ t: "delivered", ids: ["m1"] });
-    await until(() => h.marked.length === 1);
+    await until(
+      () => h.marked.length === 1,
+      "the envelope was marked delivered",
+    );
     expect(h.marked[0]).toEqual({ ids: ["m1"], sessionId: "session-main" });
 
     // The claim cancelled the deadline, so nothing is re-dispatched afterwards.
@@ -606,10 +642,16 @@ describe("IpcServer", () => {
 
     // The session that let it lapse can no longer claim it; the new holder can.
     first.write({ t: "delivered", ids: ["m1"] });
-    await until(() => h.logs.filter((line) => line.includes("delivered refused")).length === 1);
+    await until(
+      () => h.logs.filter((line) => line.includes("delivered refused")).length === 1,
+      "the lapsed holder was refused",
+    );
     expect(h.marked).toHaveLength(0);
     second.write({ t: "delivered", ids: ["m1"] });
-    await until(() => h.marked.length === 1);
+    await until(
+      () => h.marked.length === 1,
+      "the envelope was marked delivered",
+    );
     expect(h.marked[0]).toEqual({ ids: ["m1"], sessionId: "session-main" });
 
     // With nobody else eligible the envelope goes back to the spool for the next drain.
@@ -619,9 +661,15 @@ describe("IpcServer", () => {
     expect(await alone.server.pushMail(envelope("m2"))).toBe(true);
     await only.waitFor(2);
     alone.expireDeliveries();
-    await until(() => alone.logs.includes("ipc delivery deadline passed; re-dispatching"));
+    await until(
+      () => alone.logs.includes("ipc delivery deadline passed; re-dispatching"),
+      "the delivery deadline lapsed",
+    );
     only.write({ t: "delivered", ids: ["m2"] });
-    await until(() => alone.logs.includes("ipc delivered refused: id not handed to this session"));
+    await until(
+      () => alone.logs.includes("ipc delivered refused: id not handed to this session"),
+      "the lapsed `delivered` was refused",
+    );
     expect(alone.marked).toHaveLength(0);
   });
 
@@ -634,7 +682,10 @@ describe("IpcServer", () => {
     });
     stalled.write(encodeIpcFrame(hello("main", "main")));
     // No "data" listener and no resume(): the socket stays paused for the whole push.
-    await until(() => h.server.clients === 1);
+    await until(
+      () => h.server.clients === 1,
+      "the session registered",
+    );
 
     for (let i = 0; i < 400; i++) expect(await h.server.pushMail(envelope(`m${i}`))).toBe(true);
     // Backpressure holds the kernel buffer at one high-water mark instead of 400 frames.
@@ -642,13 +693,20 @@ describe("IpcServer", () => {
     expect(h.server.pendingWrites).toBeGreaterThan(0);
 
     // Once the session reads, the queue drains and nothing is left in memory.
+    // `pendingWrites` alone can read 0 between two frames while the socket still holds bytes,
+    // so the wait is on both counters and the assertion runs on the settled state.
     let received = 0;
     stalled.on("data", (chunk: Buffer) => {
       received += chunk.byteLength;
     });
-    await until(() => h.server.pendingWrites === 0);
-    expect(received).toBeGreaterThan(0);
+    await until(
+      () => h.server.pendingWrites === 0 && h.server.bufferedBytes === 0,
+      "the write queue and the socket buffer drained",
+      () => `pendingWrites=${h.server.pendingWrites}, bufferedBytes=${h.server.bufferedBytes}, received=${received}`,
+    );
+    expect(h.server.pendingWrites).toBe(0);
     expect(h.server.bufferedBytes).toBe(0);
+    expect(received).toBeGreaterThan(0);
   });
 
   test("a session that dies with a backlog queued loses nothing: the next one gets the mail", async () => {
@@ -659,7 +717,10 @@ describe("IpcServer", () => {
       stalled.once("error", reject);
     });
     stalled.write(encodeIpcFrame(hello("main", "main")));
-    await until(() => h.server.clients === 1);
+    await until(
+      () => h.server.clients === 1,
+      "the session registered",
+    );
     const second = await connect(h.path, hello("main", "main"));
     await second.waitFor(1);
 
@@ -670,7 +731,10 @@ describe("IpcServer", () => {
 
     // It dies with the backlog still queued: the queue fails, the session is dropped, the mail moves on.
     stalled.destroy();
-    await until(() => h.server.pendingWrites === 0);
+    await until(
+      () => h.server.pendingWrites === 0,
+      "the write queue drained",
+    );
     await second.waitFor(51);
     expect(second.frames.filter((frame) => frame.t === "mail")).toHaveLength(50);
     expect(h.server.clients).toBe(1);
@@ -682,15 +746,21 @@ describe("IpcServer", () => {
     const peer = await connect(h.path, hello("main", "main"));
     await peer.waitFor(1);
     peer.write({ t: "say", id: "r1", to: "rea", text: "hello" });
-    await until(() => h.sent.length === 1);
+    await until(
+      () => h.sent.length === 1,
+      "the outbox received the envelope",
+    );
 
     // The session goes silent, so its socket times out while the outbox is still working.
-    await waitClosed(peer);
+    await waitClosed(peer, "the idle socket timed out");
     expect(h.server.clients).toBe(0);
 
     // The answer arrives for a socket that is already gone: the write fails and is swallowed.
     h.releaseSend();
-    await until(() => h.server.pendingWrites === 0);
+    await until(
+      () => h.server.pendingWrites === 0,
+      "the write queue drained",
+    );
     expect(peer.frames).toHaveLength(1);
     expect(h.server.clients).toBe(0);
   });
@@ -703,7 +773,10 @@ describe("IpcServer", () => {
       stalled.once("error", reject);
     });
     stalled.write(encodeIpcFrame(hello("main", "main")));
-    await until(() => h.server.clients === 1);
+    await until(
+      () => h.server.clients === 1,
+      "the session registered",
+    );
     for (let i = 0; i < 400; i++) expect(await h.server.pushMail(envelope(`n${i}`))).toBe(true);
     expect(h.server.pendingWrites).toBeGreaterThan(0);
 
@@ -717,11 +790,31 @@ describe("IpcServer", () => {
   });
 });
 
-async function waitClosed(peer: Peer): Promise<void> {
-  while (!peer.closed) await new Promise<void>((resolve) => setImmediate(resolve));
+/** One event-loop turn; every wait in this file is a bounded loop over it. */
+function tick(): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-/** Yields to the event loop until the daemon has processed the disconnect. */
-async function until(predicate: () => boolean): Promise<void> {
-  while (!predicate()) await new Promise<void>((resolve) => setImmediate(resolve));
+/**
+ * Yields to the event loop until `predicate` holds, and fails with what was observed instead
+ * of hanging until the CI step timeout.
+ */
+async function until(predicate: () => boolean, describe: string, observed?: () => string): Promise<void> {
+  const deadline = Date.now() + UNTIL_TIMEOUT_MS;
+  while (!predicate()) {
+    if (Date.now() > deadline) {
+      const state = observed === undefined ? "" : ` (${observed()})`;
+      throw new Error(`until: condition not met after ${UNTIL_TIMEOUT_MS}ms — ${describe}${state}`);
+    }
+    await tick();
+  }
+}
+
+/** Waits for the daemon to close a peer socket; fails with the peer's state, not by hanging. */
+async function waitClosed(peer: Peer, describe = "the daemon closed the socket"): Promise<void> {
+  await until(
+    () => peer.closed,
+    describe,
+    () => `closed=${peer.closed}, frames=${peer.frames.length}, tags=${peer.frames.map((frame) => frame.t).join(",")}`,
+  );
 }
