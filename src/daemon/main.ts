@@ -4,7 +4,7 @@ import { homedir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import type { Envelope } from "../protocol/envelope.ts";
 import { PeerBusError, type PeerBusCode } from "../protocol/errors.ts";
-import { ASK_TIMEOUT_MS, DAEMON_IDLE_EXIT_MS, DEFAULT_PORT, SAY_TOOL_WAIT_MS } from "../protocol/limits.ts";
+import { ASK_TIMEOUT_MS, DAEMON_IDLE_EXIT_MS, DEFAULT_PORT, IDLE_TIMEOUT_MS, SAY_TOOL_WAIT_MS } from "../protocol/limits.ts";
 import { IpcClient, type RequestFrame } from "../shared/ipc-client.ts";
 import type { DaemonFrame } from "../shared/ipc.ts";
 import { generateSecret, parseSecret } from "./auth.ts";
@@ -236,6 +236,9 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
     },
     onStop: () => void stop(),
     log: (message) => deps.log("info", message),
+    scheduler: deps.scheduler,
+    idleTimeoutMs: IDLE_TIMEOUT_MS,
+    deliveryTimeoutMs: IDLE_TIMEOUT_MS,
   });
 
   const consent = new ConsentGate({
@@ -294,6 +297,7 @@ async function openRealTransport(hooks: TransportHooks): Promise<Transport> {
   const outbound = createOutbound({
     config: hooks.config,
     secrets,
+    blobs: hooks.blobs,
     nowMs: hooks.nowMs,
     log: hooks.log,
     sleep: (ms: number) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -323,6 +327,10 @@ async function openRealTransport(hooks: TransportHooks): Promise<Transport> {
     onStored: (env) => {
       void hooks.deliver(env).catch((err: unknown) => hooks.log("error", `deliver failed: ${codeOf(err)}`));
     },
+    // A blob that arrived without its bytes is pulled from the sender by the outbound queue.
+    fetchBlob: (peerId, envelopeId, blob) => outbound.fetchBlob(peerId, envelopeId, blob),
+    // A blob we sent is served to the peer that asks for it, even though it is not in our spool.
+    sent: (id) => outbound.sent(id),
   });
   return {
     outbox: {

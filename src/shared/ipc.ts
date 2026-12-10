@@ -103,6 +103,8 @@ export interface AskInFrame {
   maxTokens: number;
   consentRequired: boolean;
   questionSha256: string;
+  /** The question itself, so the session can run the side turn; untrusted peer data. */
+  question: string;
   agent?: string;
 }
 export interface ReplyFrame {
@@ -184,7 +186,17 @@ const KEYS: Record<string, Readonly<Record<string, true>>> = {
   consent: { t: true, id: true, allow: true },
   welcome: { t: true, self: true, peers: true, mode: true },
   mail: { t: true, envelope: true, blobPath: true },
-  "ask.in": { t: true, id: true, from: true, node: true, maxTokens: true, consentRequired: true, questionSha256: true, agent: true },
+  "ask.in": {
+    t: true,
+    id: true,
+    from: true,
+    node: true,
+    maxTokens: true,
+    consentRequired: true,
+    questionSha256: true,
+    question: true,
+    agent: true,
+  },
   reply: { t: true, id: true, ok: true, text: true, code: true, outcome: true },
   "inbox.items": { t: true, id: true, items: true, scanned: true, truncated: true },
   error: { t: true, id: true, code: true, message: true },
@@ -368,6 +380,7 @@ export function parseFrame(line: Buffer): IpcFrame {
         maxTokens: int(root["maxTokens"], "ask.in.maxTokens", 1, ASK_MAX_TOKENS_MAX),
         consentRequired: bool(root["consentRequired"], "ask.in.consentRequired"),
         questionSha256: sha,
+        question: str(root["question"], "ask.in.question"),
       };
       if (!PEER_ID.test(frame.from)) fail("ask.in.from is not a peer id");
       if (root["agent"] !== undefined) frame.agent = str(root["agent"], "ask.in.agent");

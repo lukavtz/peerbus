@@ -4,6 +4,7 @@ import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IpcServer, generateIpcToken, ipcPathFor, type IpcServerDeps } from "../../../src/daemon/ipc-server.ts";
+import type { Scheduler } from "../../../src/daemon/lifecycle.ts";
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError, type PeerBusCode } from "../../../src/protocol/errors.ts";
 import { IPC_MAX_FRAME_BYTES } from "../../../src/protocol/limits.ts";
@@ -27,7 +28,14 @@ interface Harness {
   askResult: { ok: true; text: string } | { ok: false; code: PeerBusCode };
   askError: Error | undefined;
   sendError: Error | undefined;
+  /** Holds the outbox `send` until `releaseSend()` is called. */
+  gateSend: boolean;
+  releaseSend(): void;
   blobs: Set<string>;
+  /** Fires every armed delivery deadline, newest last. */
+  expireDeliveries(): void;
+  timers: Array<{ fn: () => void; ms: number; live: boolean }>;
+  idleTimeoutMs: number;
 }
 
 const servers: IpcServer[] = [];
@@ -43,6 +51,8 @@ function envelope(id: string, agent?: string): Envelope {
   if (agent !== undefined) env.agent = agent;
   return env;
 }
+
+const waiters: Array<() => void> = [];
 
 async function harness(overrides: Partial<IpcServerDeps> = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "peerbus-ipcsrv-"));
@@ -63,7 +73,18 @@ async function harness(overrides: Partial<IpcServerDeps> = {}): Promise<Harness>
     askResult: { ok: true, text: "answer" },
     askError: undefined,
     sendError: undefined,
+    gateSend: false,
+    releaseSend: () => {
+      state.sendError = undefined;
+      state.gateSend = false;
+      for (const resume of waiters.splice(0)) resume();
+    },
     blobs: new Set(),
+    timers: [],
+    idleTimeoutMs: 60_000,
+    expireDeliveries: () => {
+      for (const job of state.timers.splice(0)) if (job.live) job.fn();
+    },
   };
   state.server = new IpcServer({
     root,
@@ -77,6 +98,7 @@ async function harness(overrides: Partial<IpcServerDeps> = {}): Promise<Harness>
     outbox: () => ({
       send: async (peerId, env, waitMs) => {
         state.sent.push({ peerId, env, waitMs });
+        if (state.gateSend) await new Promise<void>((resolve) => waiters.push(resolve));
         if (state.sendError !== undefined) throw state.sendError;
         return state.outcome;
       },
@@ -94,6 +116,7 @@ async function harness(overrides: Partial<IpcServerDeps> = {}): Promise<Harness>
       }),
       markDelivered: async (ids, sessionId) => {
         state.marked.push({ ids, sessionId });
+        state.mailbox.items = state.mailbox.items.filter((item) => !ids.includes(item.id));
       },
     },
     status: () => ({ listen: "127.0.0.1:9737", connections: 2, pid: 99, startedAt: 1_700_000_000_000 }),
@@ -105,6 +128,19 @@ async function harness(overrides: Partial<IpcServerDeps> = {}): Promise<Harness>
       state.stops += 1;
     },
     log: (message) => state.logs.push(message),
+    scheduler: {
+      setTimeout: (fn, ms) => {
+        const job = { fn, ms, live: true };
+        state.timers.push(job);
+        return {
+          cancel: () => {
+            job.live = false;
+          },
+        };
+      },
+    },
+    idleTimeoutMs: state.idleTimeoutMs,
+    deliveryTimeoutMs: 30_000,
     ...overrides,
   });
   servers.push(state.server);
@@ -414,11 +450,11 @@ describe("IpcServer", () => {
     expect(main.frames).toHaveLength(1);
     expect(worker.frames).toHaveLength(2);
 
-    expect(h.server.pushAskIn({ t: "ask.in", id: "a1", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), agent: "worker" })).toBe(true);
+    expect(h.server.pushAskIn({ t: "ask.in", id: "a1", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), question: "why?", agent: "worker" })).toBe(true);
     await worker.waitFor(3);
     expect(worker.frames[2]).toMatchObject({ t: "ask.in", id: "a1" });
-    expect(h.server.pushAskIn({ t: "ask.in", id: "a2", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), agent: "ghost" })).toBe(false);
-    expect(h.server.pushAskIn({ t: "ask.in", id: "a3", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64) })).toBe(true);
+    expect(h.server.pushAskIn({ t: "ask.in", id: "a2", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), question: "why?", agent: "ghost" })).toBe(false);
+    expect(h.server.pushAskIn({ t: "ask.in", id: "a3", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64), question: "why?" })).toBe(true);
     await main.waitFor(2);
     expect(main.frames[1]).toMatchObject({ t: "ask.in", id: "a3" });
   });
@@ -501,18 +537,180 @@ describe("IpcServer", () => {
     expect(peer.frames[2]).toMatchObject({ t: "mail", blobPath: join(h.root, "blobs", "f".repeat(64)) });
   });
 
-  test("with no client connected nothing is pushed", async () => {
+  test("only a session that was handed an envelope may report it delivered", async () => {
     const h = await harness();
-    expect(await h.server.pushMail(envelope("m1"))).toBe(false);
-    expect(
-      h.server.pushAskIn({ t: "ask.in", id: "a1", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "e".repeat(64) }),
-    ).toBe(false);
+    h.mailbox = { items: [envelope("a"), envelope("b")], scanned: 2, truncated: false };
+    const main = await connect(h.path, hello("main", "main"));
+    await main.waitFor(1);
+    const sub = await connect(h.path, hello("worker", "sub"));
+    await sub.waitFor(1);
+
+    // A session that was never given the mail cannot swallow it.
+    sub.write({ t: "delivered", ids: ["a"] });
+    await until(() => h.logs.includes("ipc delivered refused: id not handed to this session"));
+    expect(h.marked).toHaveLength(0);
+
+    main.write({ t: "inbox", limit: 10 });
+    await main.waitFor(2);
+    const given = (main.frames[1] as Extract<IpcFrame, { t: "inbox.items" }>).items;
+    expect(given.map((item) => item.envelope.id)).toEqual(["a", "b"]);
+
+    // Exactly the ids it was given, and not one more.
+    main.write({ t: "delivered", ids: ["a", "never-handed"] });
+    await until(() => h.marked.length === 1);
+    expect(h.marked[0]).toEqual({ ids: ["a"], sessionId: "session-main" });
+
+    // What it did not confirm is still undelivered and comes back on the next drain.
+    main.write({ t: "inbox", limit: 10 });
+    await main.waitFor(3);
+    const rest = (main.frames[2] as Extract<IpcFrame, { t: "inbox.items" }>).items;
+    expect(rest.map((item) => item.envelope.id)).toEqual(["b"]);
+  });
+
+  test("a pushed envelope may be claimed only by the session that received it", async () => {
+    const h = await harness();
+    const first = await connect(h.path, hello("main", "main"));
+    await first.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+
+    expect(await h.server.pushMail(envelope("m1"))).toBe(true);
+    await first.waitFor(2);
+
+    second.write({ t: "delivered", ids: ["m1"] });
+    await until(() => h.logs.includes("ipc delivered refused: id not handed to this session"));
+    expect(h.marked).toHaveLength(0);
+
+    first.write({ t: "delivered", ids: ["m1"] });
+    await until(() => h.marked.length === 1);
+    expect(h.marked[0]).toEqual({ ids: ["m1"], sessionId: "session-main" });
+
+    // The claim cancelled the deadline, so nothing is re-dispatched afterwards.
+    h.expireDeliveries();
+    expect(second.frames).toHaveLength(1);
+  });
+
+  test("an envelope nobody confirms is re-dispatched when the deadline passes", async () => {
+    const h = await harness();
+    const first = await connect(h.path, hello("main", "main"));
+    await first.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+
+    expect(await h.server.pushMail(envelope("m1"))).toBe(true);
+    await first.waitFor(2);
+    h.expireDeliveries();
+    await second.waitFor(2);
+    expect(second.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+    expect(h.logs).toContain("ipc delivery deadline passed; re-dispatching");
+
+    // The session that let it lapse can no longer claim it; the new holder can.
+    first.write({ t: "delivered", ids: ["m1"] });
+    await until(() => h.logs.filter((line) => line.includes("delivered refused")).length === 1);
+    expect(h.marked).toHaveLength(0);
+    second.write({ t: "delivered", ids: ["m1"] });
+    await until(() => h.marked.length === 1);
+    expect(h.marked[0]).toEqual({ ids: ["m1"], sessionId: "session-main" });
+
+    // With nobody else eligible the envelope goes back to the spool for the next drain.
+    const alone = await harness();
+    const only = await connect(alone.path, hello("main", "main"));
+    await only.waitFor(1);
+    expect(await alone.server.pushMail(envelope("m2"))).toBe(true);
+    await only.waitFor(2);
+    alone.expireDeliveries();
+    await until(() => alone.logs.includes("ipc delivery deadline passed; re-dispatching"));
+    only.write({ t: "delivered", ids: ["m2"] });
+    await until(() => alone.logs.includes("ipc delivered refused: id not handed to this session"));
+    expect(alone.marked).toHaveLength(0);
+  });
+
+  test("a session that never reads cannot make the daemon buffer the backlog", async () => {
+    const h = await harness();
+    const stalled = createConnection(h.path);
+    await new Promise<void>((resolve, reject) => {
+      stalled.once("connect", resolve);
+      stalled.once("error", reject);
+    });
+    stalled.write(encodeIpcFrame(hello("main", "main")));
+    // No "data" listener and no resume(): the socket stays paused for the whole push.
+    await until(() => h.server.clients === 1);
+
+    for (let i = 0; i < 400; i++) expect(await h.server.pushMail(envelope(`m${i}`))).toBe(true);
+    // Backpressure holds the kernel buffer at one high-water mark instead of 400 frames.
+    expect(h.server.bufferedBytes).toBeLessThan(64 * 1024);
+    expect(h.server.pendingWrites).toBeGreaterThan(0);
+
+    // Once the session reads, the queue drains and nothing is left in memory.
+    let received = 0;
+    stalled.on("data", (chunk: Buffer) => {
+      received += chunk.byteLength;
+    });
+    await until(() => h.server.pendingWrites === 0);
+    expect(received).toBeGreaterThan(0);
+    expect(h.server.bufferedBytes).toBe(0);
+  });
+
+  test("a session that dies with a backlog queued loses nothing: the next one gets the mail", async () => {
+    const h = await harness();
+    const stalled = createConnection(h.path);
+    await new Promise<void>((resolve, reject) => {
+      stalled.once("connect", resolve);
+      stalled.once("error", reject);
+    });
+    stalled.write(encodeIpcFrame(hello("main", "main")));
+    await until(() => h.server.clients === 1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+
+    // The first session is handed everything and never reads, so the queue holds the backlog.
+    for (let i = 0; i < 50; i++) expect(await h.server.pushMail(envelope(`m${i}`))).toBe(true);
+    expect(h.server.pendingWrites).toBeGreaterThan(0);
+    expect(second.frames).toHaveLength(1);
+
+    // It dies with the backlog still queued: the queue fails, the session is dropped, the mail moves on.
+    stalled.destroy();
+    await until(() => h.server.pendingWrites === 0);
+    await second.waitFor(51);
+    expect(second.frames.filter((frame) => frame.t === "mail")).toHaveLength(50);
+    expect(h.server.clients).toBe(1);
+  });
+
+  test("a reply to a session that died while the outbox was busy is dropped, not thrown", async () => {
+    const h = await harness({ idleTimeoutMs: 40 });
+    h.gateSend = true;
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "say", id: "r1", to: "rea", text: "hello" });
+    await until(() => h.sent.length === 1);
+
+    // The session goes silent, so its socket times out while the outbox is still working.
+    await waitClosed(peer);
+    expect(h.server.clients).toBe(0);
+
+    // The answer arrives for a socket that is already gone: the write fails and is swallowed.
+    h.releaseSend();
+    await until(() => h.server.pendingWrites === 0);
+    expect(peer.frames).toHaveLength(1);
     expect(h.server.clients).toBe(0);
   });
 
-  test("closing twice is safe and removes the socket file", async () => {
+  test("closing twice is safe, drops a queued backlog and removes the socket file", async () => {
     const h = await harness();
+    const stalled = createConnection(h.path);
+    await new Promise<void>((resolve, reject) => {
+      stalled.once("connect", resolve);
+      stalled.once("error", reject);
+    });
+    stalled.write(encodeIpcFrame(hello("main", "main")));
+    await until(() => h.server.clients === 1);
+    for (let i = 0; i < 400; i++) expect(await h.server.pushMail(envelope(`n${i}`))).toBe(true);
+    expect(h.server.pendingWrites).toBeGreaterThan(0);
+
     await h.server.close();
+    // A deliberate shutdown fails the queued writes without logging them as socket failures.
+    expect(h.server.pendingWrites).toBe(0);
+    expect(h.logs).not.toContain("ipc write failed: socket closed");
     await h.server.close();
     expect(h.server.clients).toBe(0);
     await expect(stat(h.path)).rejects.toThrow();

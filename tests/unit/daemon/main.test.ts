@@ -356,6 +356,8 @@ describe("the real transport wiring", () => {
         return {
           send: async () => outcome,
           ask: async () => ({ ok: true, text: "42" }),
+          fetchBlob: async () => {},
+          sent: () => undefined,
           close: async () => {
             closed += 1;
           },
@@ -420,6 +422,11 @@ describe("the real transport wiring", () => {
     expect(await client.request({ t: "status", id: "s4" }, 2_000)).toMatchObject({ t: "status", connections: 3, listen: "127.0.0.1:9737" });
 
     // A freshly spooled envelope is pushed; one whose blob digest is unusable is logged, not thrown.
+    const fetchBlob = serverOptions[0]?.["fetchBlob"] as (peerId: string, envelopeId: string, blob: { sha256: string; size: number; name: string }) => Promise<void>;
+    const sent = serverOptions[0]?.["sent"] as (id: string) => Envelope | undefined;
+    await fetchBlob("rea", "e1", { sha256: "c".repeat(64), size: 1, name: "n" });
+    expect(sent("e1")).toBeUndefined();
+
     const onStored = serverOptions[0]?.["onStored"] as (env: Envelope) => void;
     onStored({ id: "m1", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0, text: "hi" });
     onStored({ id: "m2", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0, text: "hi", blob: { sha256: "not-a-digest", size: 1, name: "n" } });

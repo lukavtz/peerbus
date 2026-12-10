@@ -114,7 +114,7 @@ describe("parseFrame", () => {
       { t: "status" },
       { t: "consent", id: "c", allow: true },
       { t: "welcome", self: "luxvtz", peers: ["rea"], mode: "tailnet" },
-      { t: "ask.in", id: "i", from: "rea", node: "n", maxTokens: 8, consentRequired: true, questionSha256: "a".repeat(64) },
+      { t: "ask.in", id: "i", from: "rea", node: "n", maxTokens: 8, consentRequired: true, questionSha256: "a".repeat(64), question: "why?" },
       { t: "reply", id: "r", ok: false, code: "timeout" },
       { t: "reply", id: "r", ok: true, outcome: "duplicate" },
       { t: "inbox.items", id: "i", items: [], scanned: 0, truncated: false },
@@ -160,7 +160,7 @@ describe("parseFrame", () => {
       '{"t":"reply","id":"r","ok":true,"code":"not_a_code"}',
       '{"t":"reply","id":"r","ok":true,"outcome":"maybe"}',
       `{"t":"ask.in","id":"i","from":"rea","node":"n","maxTokens":1,"consentRequired":false,"questionSha256":"zz"}`,
-      `{"t":"ask.in","id":"i","from":"REA","node":"n","maxTokens":1,"consentRequired":false,"questionSha256":"${"a".repeat(64)}"}`,
+      `{"t":"ask.in","id":"i","from":"REA","node":"n","maxTokens":1,"consentRequired":false,"questionSha256":"${"a".repeat(64)}","question":"q"}`,
       '{"t":"mail","envelope":{"id":"m","kind":"say","from":"rea","to":"luxvtz","hop":1}}',
       '{"t":"mail","envelope":{"id":"m","kind":"inbox","from":"rea","to":"luxvtz","agent":"main","hop":0}}',
       '{"t":"mail","envelope":{"id":"m","kind":"say","from":"rea","to":"luxvtz","agent":"main","hop":0},"blobPath":1}',
@@ -213,7 +213,7 @@ describe("IpcClient", () => {
     const answer = client.request({ t: "status" }, 2_000);
     const socket = helloSocket(daemon);
     daemon.send(socket, { t: "mail", envelope: { id: "m", kind: "say", from: "rea", to: "luxvtz", agent: "main", hop: 0 } });
-    daemon.send(socket, { t: "ask.in", id: "i", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "b".repeat(64) });
+    daemon.send(socket, { t: "ask.in", id: "i", from: "rea", node: "n", maxTokens: 4, consentRequired: false, questionSha256: "b".repeat(64), question: "why?" });
     // An answer to nothing and a second hello are ignored rather than delivered.
     daemon.send(socket, { t: "reply", id: "unknown", ok: true });
     daemon.send(socket, { t: "hello", ok: true });

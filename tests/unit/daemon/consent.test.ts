@@ -55,7 +55,9 @@ describe("ConsentGate", () => {
       consentRequired: false,
     });
     expect(h.pushed[0]?.questionSha256).toMatch(/^[0-9a-f]{64}$/);
-    expect(JSON.stringify(h.pushed[0])).not.toContain("what is the port?");
+    // The question travels so the session can run the side turn; the audit line never carries it.
+    expect(h.pushed[0]?.question).toBe("what is the port?");
+    expect(h.logs).toHaveLength(0);
     expect(h.gate.pending).toBe(1);
 
     // The reply is what settles an `allow` grant; a refusal still wins if one arrives.
@@ -75,6 +77,7 @@ describe("ConsentGate", () => {
     expect(h.gate.settle("a2", { ok: true, text: "9737" })).toBe(true);
     await expect(pending).resolves.toEqual({ ok: true, text: "9737" });
     expect(h.logs[0]).toContain("consent granted for a2 from rea");
+    expect(h.logs[0]).not.toContain("what is the port?");
   });
 
   test("a refused confirmation is consent_denied and the grant is spent", async () => {
@@ -152,7 +155,7 @@ describe("ConsentGate", () => {
     const h = harness("allow");
     const env: Envelope = { id: "c1", kind: "ask", from: "rea", to: "luxvtz", agent: "worker", hop: 0 };
     const pending = h.gate.request(env);
-    expect(h.pushed[0]).toMatchObject({ id: "c1", agent: "worker", maxTokens: 0 });
+    expect(h.pushed[0]).toMatchObject({ id: "c1", agent: "worker", maxTokens: 0, question: "" });
     expect(h.pushed[0]?.questionSha256).toBe("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
     expect(h.gate.settle("c1", { ok: false, code: "internal" })).toBe(true);
     await expect(pending).resolves.toEqual({ ok: false, code: "internal" });

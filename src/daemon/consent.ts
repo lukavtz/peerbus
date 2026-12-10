@@ -48,9 +48,8 @@ export class ConsentGate {
     const policy = this.#deps.policy(env.from);
     if (policy === "deny") return Promise.resolve({ ok: false, code: "consent_denied" });
 
-    const questionSha256 = createHash("sha256")
-      .update(env.text ?? "", "utf8")
-      .digest("hex");
+    const question = env.text ?? "";
+    const questionSha256 = createHash("sha256").update(question, "utf8").digest("hex");
     const frame: AskInFrame = {
       t: "ask.in",
       id: env.id,
@@ -59,6 +58,7 @@ export class ConsentGate {
       maxTokens: env.ask?.maxTokens ?? 0,
       consentRequired: policy === "confirm",
       questionSha256,
+      question,
     };
     if (env.agent !== undefined) frame.agent = env.agent;
     if (!this.#deps.deliver(frame)) return Promise.resolve({ ok: false, code: "no_session" });
