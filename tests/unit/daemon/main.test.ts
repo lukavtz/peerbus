@@ -16,6 +16,7 @@ import {
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError } from "../../../src/protocol/errors.ts";
 import { generateSecret } from "../../../src/daemon/auth.ts";
+import { BlobStore } from "../../../src/daemon/blobs.ts";
 import type { createOutbound as realCreateOutbound } from "../../../src/daemon/outbound.ts";
 import type { startServer as realStartServer } from "../../../src/daemon/server.ts";
 import { IpcClient } from "../../../src/shared/ipc-client.ts";
@@ -116,6 +117,7 @@ function deps(root: string, lines: string[], overrides: Partial<CliDeps> = {}): 
     pid: 4242,
     scheduler: { setTimeout: () => ({ cancel: () => {} }) },
     idleExitMs: 900_000,
+    gcIntervalMs: 600_000,
     tailnetWaitMs: 30_000,
     out: (line) => lines.push(line),
     exec: async () => ({ code: 0, stdout: STATUS_JSON, stderr: "" }),
@@ -448,6 +450,127 @@ describe("the real transport wiring", () => {
   });
 });
 
+describe("blob housekeeping", () => {
+  /** A store whose quota holds two 400-byte blobs, so a third puts it over. */
+  function smallStore(root: string): BlobStore {
+    return new BlobStore(root, { quotaTotal: 1_000, quotaPerPeer: 8_000 });
+  }
+
+  async function storeBlob(blobs: BlobStore, root: string, body: string): Promise<{ sha256: string; size: number }> {
+    const file = join(root, `${body}.bin`);
+    await writeFile(file, body.repeat(400));
+    return blobs.putFile(file);
+  }
+
+  test("the scheduled gc evicts the least recently used unpinned blob and logs the count", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const logs: string[] = [];
+    const timers: Array<{ fn: () => void; ms: number; live: boolean }> = [];
+    let blobs!: BlobStore;
+    const d = deps(root, [], {
+      log: (level, message) => logs.push(`${level}: ${message}`),
+      scheduler: {
+        setTimeout: (fn, ms) => {
+          const job = { fn, ms, live: true };
+          timers.push(job);
+          return {
+            cancel: () => {
+              job.live = false;
+            },
+          };
+        },
+      },
+      createBlobStore: (storeRoot) => {
+        blobs = smallStore(storeRoot);
+        return blobs;
+      },
+      openTransport: async () => fakeTransport(),
+    });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+
+    // The startup pass ran through the injected scheduler's sibling: no timer has fired yet.
+    expect(logs.filter((line) => line.includes("blob gc"))).toHaveLength(0);
+    const tick = timers.find((job) => job.ms === 600_000);
+    expect(tick).toBeDefined();
+
+    const first = await storeBlob(blobs, root, "a");
+    const second = await storeBlob(blobs, root, "b");
+    const third = await storeBlob(blobs, root, "c");
+    blobs.pin(third.sha256, "undelivered-envelope");
+
+    // One tick of the injected scheduler: the oldest unpinned blob goes, the pinned one stays.
+    tick?.fn();
+    await eventually(async () => logs.some((line) => line.includes("blob gc removed")));
+    expect(logs).toContain("info: blob gc removed 1 blob(s)");
+    expect(await blobs.has(first.sha256)).toBe(false);
+    expect(await blobs.has(second.sha256)).toBe(true);
+    expect(await blobs.has(third.sha256)).toBe(true);
+
+    // The tick re-armed itself through the same scheduler, and no digest or name reached the log.
+    await eventually(async () => timers.filter((job) => job.ms === 600_000 && job.live).length === 2);
+    expect(logs.join("\n")).not.toContain(first.sha256);
+    expect(logs.join("\n")).not.toContain("a.bin");
+
+    // A store that throws does not take the daemon down; the code is logged.
+    const failing = await tempRoot();
+    await writeFile(join(failing, "config.json"), JSON.stringify(CONFIG));
+    const failureLogs: string[] = [];
+    const failingDeps = deps(failing, [], {
+      log: (level, message) => failureLogs.push(`${level}: ${message}`),
+      createBlobStore: (storeRoot) =>
+        Object.assign(new BlobStore(storeRoot), {
+          gc: () => Promise.reject(new PeerBusError("internal", "disk on fire")),
+        }),
+      openTransport: async () => fakeTransport(),
+    });
+    const failingHandle = await startDaemon(failingDeps);
+    stops.push(failingHandle.stop);
+    expect(failureLogs).toContain("warn: blob gc failed: internal");
+  });
+
+  test("a blob fetch that cannot fit the free space is refused before any byte is requested", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const logs: string[] = [];
+    const serverOptions: Array<Record<string, unknown>> = [];
+    let fetched = 0;
+    const blobs = new BlobStore(root);
+    // A disk with 1 KiB free: the 64 KiB blob cannot be received.
+    Object.defineProperty(blobs, "freeSpace", { value: () => Promise.resolve(1_024) });
+    const d = deps(root, [], {
+      log: (level, message) => logs.push(`${level}: ${message}`),
+      createBlobStore: () => blobs,
+      createOutbound: (() => ({
+        send: async () => ({ outcome: "delivered" }),
+        ask: async () => ({ ok: true, text: "42" }),
+        fetchBlob: async () => {
+          fetched += 1;
+        },
+        sent: () => undefined,
+        close: async () => {},
+      })) as unknown as typeof realCreateOutbound,
+      startServer: (async (options: Record<string, unknown>) => {
+        serverOptions.push(options);
+        return { address: "127.0.0.1", port: 9737, connections: () => 0, close: async () => {} };
+      }) as unknown as typeof realStartServer,
+    });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+
+    const fetchBlob = serverOptions[0]?.["fetchBlob"] as (peerId: string, id: string, blob: { sha256: string; size: number; name: string }) => Promise<void>;
+    const tooBig = { sha256: "c".repeat(64), size: 65_536, name: "big.bin" };
+    await expect(fetchBlob("rea", "e1", tooBig)).rejects.toMatchObject({ code: "blob_quota" });
+    expect(fetched).toBe(0);
+    expect(logs).toContain("warn: rea: blob fetch refused: blob_quota");
+
+    // A blob that does fit goes through to the outbound queue unchanged.
+    await fetchBlob("rea", "e2", { sha256: "d".repeat(64), size: 512, name: "small.bin" });
+    expect(fetched).toBe(1);
+  });
+});
+
 describe("the bind address", () => {
   /** Records the Tailscale calls and answers them with a running tailnet. */
   function tailnetExec(calls: string[]): CliDeps["exec"] {
@@ -720,12 +843,17 @@ describe("startDaemon and the IPC commands", () => {
   test("the idle exit fires once nothing is connected and re-arms while a session is", async () => {
     const root = await tempRoot();
     await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
-    const timers: Array<() => void> = [];
+    const timers: Array<{ fn: () => void; ms: number; live: boolean }> = [];
     const d = deps(root, [], {
       scheduler: {
-        setTimeout: (fn) => {
-          timers.push(fn);
-          return { cancel: () => {} };
+        setTimeout: (fn, ms) => {
+          const job = { fn, ms, live: true };
+          timers.push(job);
+          return {
+            cancel: () => {
+              job.live = false;
+            },
+          };
         },
       },
       openTransport: async () => fakeTransport(),
@@ -736,14 +864,22 @@ describe("startDaemon and the IPC commands", () => {
     const client = new IpcClient(ready.ipcPath, ready.ipcToken, { agent: "main", kind: "main", sessionId: "s1", pid: 7 });
     await client.connect();
 
-    timers[0]?.(); // busy: a session is connected, so the countdown starts over
-    expect(timers).toHaveLength(2);
+    // Two timers are armed: the idle countdown and the blob gc tick, both through the injected scheduler.
+    const idleJob = timers.find((job) => job.ms === 900_000);
+    const gcJob = timers.find((job) => job.ms === 600_000);
+    expect(idleJob).toBeDefined();
+    expect(gcJob).toBeDefined();
+
+    idleJob?.fn(); // busy: a session is connected, so the countdown starts over
+    expect(timers.filter((job) => job.ms === 900_000 && job.live)).toHaveLength(2);
     await expect(stat(join(root, "run", "daemon.lock"))).resolves.toBeDefined();
 
     client.close();
     await eventually(async () => handle.ipc.clients === 0);
-    timers[1]?.(); // idle: the daemon stops itself
+    const rearmed = timers.filter((job) => job.ms === 900_000).at(-1);
+    rearmed?.fn(); // idle: the daemon stops itself
     await eventually(async () => !(await exists(join(root, "run", "daemon.lock"))));
+    expect(timers.filter((job) => job.ms === 600_000 && job.live)).toHaveLength(0);
   });
 
   test("a second daemon on the same root is refused", async () => {

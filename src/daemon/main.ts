@@ -76,6 +76,10 @@ export interface DaemonDeps {
   pid: number;
   scheduler: Scheduler;
   idleExitMs: number;
+  /** How often the blob store evicts down to its quota. */
+  gcIntervalMs: number;
+  /** Injected by tests, which need a store with a small quota or a full disk. */
+  createBlobStore?: (root: string) => BlobStore;
   /** Injected by tests; `serve` uses the real transport when it is absent. */
   openTransport?: (hooks: TransportHooks) => Promise<Transport>;
   /** Injected by tests; `serve` loads the real outbound queue when it is absent. */
@@ -108,6 +112,7 @@ usage:
   peerbus --help`;
 
 const TAILNET_WAIT_MS = 30_000;
+const GC_INTERVAL_MS = 600_000;
 
 const POSITIONALS: Record<string, number> = {
   serve: 0,
@@ -201,7 +206,7 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
   const dedup = new Dedup(paths.root);
   await dedup.load(nowMs());
   const spool = new Spool(paths.root, dedup);
-  const blobs = new BlobStore(paths.root);
+  const blobs = deps.createBlobStore?.(paths.root) ?? new BlobStore(paths.root);
   const lifecycle = new Lifecycle(paths.root, nowMs, deps.scheduler);
   await lifecycle.acquire();
 
@@ -209,15 +214,34 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
   const startedAt = nowMs();
   let stopped = false;
   let idle: { cancel(): void } | undefined;
+  let gcTimer: { cancel(): void } | undefined;
   let opened!: Transport;
   const stop = async (): Promise<void> => {
     if (stopped) return;
     stopped = true;
     idle?.cancel();
+    gcTimer?.cancel();
     await ipc.close();
     await opened.close();
     await lifecycle.release();
     await deps.onShutdown?.();
+  };
+
+  // Quota eviction is the only thing that keeps a long-running daemon from filling the disk:
+  // it runs once after startup, so a restart reclaims what the previous run left, then on a timer.
+  const collect = async (): Promise<void> => {
+    try {
+      const removed = await blobs.gc(nowMs());
+      if (removed > 0) deps.log("info", `blob gc removed ${removed} blob(s)`);
+    } catch (err) {
+      deps.log("warn", `blob gc failed: ${codeOf(err)}`);
+    }
+  };
+  const scheduleGc = (): void => {
+    if (stopped) return;
+    gcTimer = deps.scheduler.setTimeout(() => {
+      void collect().then(scheduleGc);
+    }, deps.gcIntervalMs);
   };
 
   const ipc = new IpcServer({
@@ -294,6 +318,8 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
     () => ipc.clients > 0 || opened.connections() > 0,
     () => void stop(),
   );
+  await collect();
+  scheduleGc();
   deps.log("info", `listening on ${opened.listen}, ipc ${ipcPath}`);
   return { info: ready, ipc, stop };
 }
@@ -349,8 +375,15 @@ async function openRealTransport(hooks: TransportHooks, deps: DaemonDeps): Promi
     onStored: (env) => {
       void hooks.deliver(env).catch((err: unknown) => hooks.log("error", `deliver failed: ${codeOf(err)}`));
     },
-    // A blob that arrived without its bytes is pulled from the sender by the outbound queue.
-    fetchBlob: (peerId, envelopeId, blob) => outbound.fetchBlob(peerId, envelopeId, blob),
+    // A blob that arrived without its bytes is pulled from the sender by the outbound queue, and
+    // only after the free space is checked: a transfer that cannot fit must not start at all.
+    fetchBlob: async (peerId, envelopeId, blob) => {
+      if ((await hooks.blobs.freeSpace()) < blob.size) {
+        hooks.log("warn", `${peerId}: blob fetch refused: blob_quota`);
+        throw new PeerBusError("blob_quota", "not enough free space for the blob");
+      }
+      await outbound.fetchBlob(peerId, envelopeId, blob);
+    },
     // A blob we sent is served to the peer that asks for it, even though it is not in our spool.
     sent: (id) => outbound.sent(id),
   });
@@ -385,6 +418,7 @@ export function defaultDeps(tailscale = "tailscale"): CliDeps {
     pid: process.pid,
     scheduler: realScheduler,
     idleExitMs: DAEMON_IDLE_EXIT_MS,
+    gcIntervalMs: GC_INTERVAL_MS,
     tailnetWaitMs: TAILNET_WAIT_MS,
     out: (line) => void process.stdout.write(`${line}\n`),
     exec: (args) => defaultExec(tailscale, args),
