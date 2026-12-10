@@ -14,8 +14,11 @@ import { ConsentGate } from "./consent.ts";
 import { Dedup } from "./dedup.ts";
 import { IpcServer, generateIpcToken, type Outbox } from "./ipc-server.ts";
 import { Lifecycle, realScheduler, type DaemonInfo, type Scheduler } from "./lifecycle.ts";
+// Type positions only: the real modules are loaded on demand by `serve`, never by a test.
+import type { createOutbound } from "./outbound.ts";
+import type { startServer } from "./server.ts";
 import { Spool } from "./spool.ts";
-import { defaultExec, selfIPv4, status, type Exec } from "./tailscale.ts";
+import { defaultExec, selfIPv4, status, waitReady, whois, type Exec } from "./tailscale.ts";
 
 export type Log = (level: "info" | "warn" | "error", message: string) => void;
 
@@ -57,6 +60,10 @@ export interface Transport {
 }
 
 export interface DaemonDeps {
+  /** The Tailscale CLI, for `pair` and for a tailnet bind. */
+  exec: Exec;
+  /** How long `tailscale wait` may take before a tailnet bind is refused. */
+  tailnetWaitMs: number;
   /** Resolves when the daemon has closed its sockets, so `serve` knows when to exit. */
   onShutdown?: () => Promise<void> | void;
   /** `serve` stays up until this resolves; the real entry waits for the shutdown signal. */
@@ -71,6 +78,10 @@ export interface DaemonDeps {
   idleExitMs: number;
   /** Injected by tests; `serve` uses the real transport when it is absent. */
   openTransport?: (hooks: TransportHooks) => Promise<Transport>;
+  /** Injected by tests; `serve` loads the real outbound queue when it is absent. */
+  createOutbound?: typeof createOutbound;
+  /** Injected by tests; `serve` loads the real peer server when it is absent. */
+  startServer?: typeof startServer;
 }
 
 export interface DaemonHandle {
@@ -81,7 +92,6 @@ export interface DaemonHandle {
 
 export interface CliDeps extends DaemonDeps {
   out: (line: string) => void;
-  exec: Exec;
 }
 
 const USAGE = `peerbus — private peer-to-peer mail for agents over Tailscale
@@ -96,6 +106,8 @@ usage:
   peerbus inbox [--limit <n>]
   peerbus stop
   peerbus --help`;
+
+const TAILNET_WAIT_MS = 30_000;
 
 const POSITIONALS: Record<string, number> = {
   serve: 0,
@@ -193,7 +205,7 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
   const lifecycle = new Lifecycle(paths.root, nowMs, deps.scheduler);
   await lifecycle.acquire();
 
-  const openTransport = deps.openTransport ?? openRealTransport;
+  const openTransport = deps.openTransport ?? ((hooks: TransportHooks) => openRealTransport(hooks, deps));
   const startedAt = nowMs();
   let stopped = false;
   let idle: { cancel(): void } | undefined;
@@ -286,9 +298,17 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
   return { info: ready, ipc, stop };
 }
 
-/** The real wiring, loaded on demand so the CLI can be driven by fakes without a tailnet. */
-async function openRealTransport(hooks: TransportHooks): Promise<Transport> {
-  const [{ createOutbound }, { startServer }] = await Promise.all([import("./outbound.ts"), import("./server.ts")]);
+/** The real wiring; its two factories come from `deps`, defaulting to the transport slice. */
+async function openRealTransport(hooks: TransportHooks, deps: DaemonDeps): Promise<Transport> {
+  const createOutbound = deps.createOutbound ?? (await import("./outbound.ts")).createOutbound;
+  const startServer = deps.startServer ?? (await import("./server.ts")).startServer;
+  // The bind address is resolved here, before any socket exists: no tailnet means no listener.
+  const tailnet = hooks.config.self.listen.mode === "tailnet";
+  let address = "127.0.0.1";
+  if (tailnet) {
+    await waitReady(deps.exec, deps.tailnetWaitMs);
+    address = selfIPv4(await status(deps.exec));
+  }
   const secrets = new Map<string, Buffer>();
   for (const peerId of Object.keys(hooks.config.peers)) {
     const text = await readFile(join(hooks.paths.keys, `${peerId}.key`), "utf8").catch(() => undefined);
@@ -309,6 +329,8 @@ async function openRealTransport(hooks: TransportHooks): Promise<Transport> {
     blobs: hooks.blobs,
     nowMs: hooks.nowMs,
     log: hooks.log,
+    address,
+    ...(tailnet ? { whois: (ip: string) => whois(deps.exec, ip) } : {}),
     onAsk: async (env, reply) => {
       const answer = await hooks.consent.request(env);
       const response: Envelope = answer.ok
@@ -363,6 +385,7 @@ export function defaultDeps(tailscale = "tailscale"): CliDeps {
     pid: process.pid,
     scheduler: realScheduler,
     idleExitMs: DAEMON_IDLE_EXIT_MS,
+    tailnetWaitMs: TAILNET_WAIT_MS,
     out: (line) => void process.stdout.write(`${line}\n`),
     exec: (args) => defaultExec(tailscale, args),
   };

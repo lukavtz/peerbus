@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,6 +16,8 @@ import {
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError } from "../../../src/protocol/errors.ts";
 import { generateSecret } from "../../../src/daemon/auth.ts";
+import type { createOutbound as realCreateOutbound } from "../../../src/daemon/outbound.ts";
+import type { startServer as realStartServer } from "../../../src/daemon/server.ts";
 import { IpcClient } from "../../../src/shared/ipc-client.ts";
 import type { TransportHooks } from "../../../src/daemon/main.ts";
 import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
@@ -95,6 +97,7 @@ const STATUS_JSON = JSON.stringify({
   Self: { DNSName: "luxvtz.tail1234.ts.net.", TailscaleIPs: ["100.64.0.5", "fd7a::1"] },
   Peer: {},
 });
+const WHOIS_JSON = JSON.stringify({ Node: { StableID: "nReaCNTRL", Name: "rea.tail1234.ts.net." } });
 
 function deps(root: string, lines: string[], overrides: Partial<CliDeps> = {}): CliDeps {
   return {
@@ -106,6 +109,7 @@ function deps(root: string, lines: string[], overrides: Partial<CliDeps> = {}): 
     pid: 4242,
     scheduler: { setTimeout: () => ({ cancel: () => {} }) },
     idleExitMs: 900_000,
+    tailnetWaitMs: 30_000,
     out: (line) => lines.push(line),
     exec: async () => ({ code: 0, stdout: STATUS_JSON, stderr: "" }),
     ...overrides,
@@ -350,26 +354,23 @@ describe("the real transport wiring", () => {
     const serverOptions: Array<Record<string, unknown>> = [];
     let outcome: { outcome: "delivered" } | { outcome: "rejected"; code: "spool_full" } = { outcome: "delivered" };
     let closed = 0;
-    mock.module("../../../src/daemon/outbound.ts", () => ({
-      createOutbound: (options: Record<string, unknown>) => {
-        outboundOptions.push(options);
-        return {
-          send: async () => outcome,
-          ask: async () => ({ ok: true, text: "42" }),
-          fetchBlob: async () => {},
-          sent: () => undefined,
-          close: async () => {
-            closed += 1;
-          },
-        };
-      },
-    }));
-    mock.module("../../../src/daemon/server.ts", () => ({
-      startServer: async (options: Record<string, unknown>) => {
-        serverOptions.push(options);
-        return { address: "127.0.0.1", port: 9737, connections: () => 3, close: async () => void (closed += 1) };
-      },
-    }));
+    // Injected through `deps`, never through `mock.module`: a module mock would leak into every later test file.
+    const createOutbound = ((options: Record<string, unknown>) => {
+      outboundOptions.push(options);
+      return {
+        send: async () => outcome,
+        ask: async () => ({ ok: true, text: "42" }),
+        fetchBlob: async () => {},
+        sent: () => undefined,
+        close: async () => {
+          closed += 1;
+        },
+      };
+    }) as unknown as typeof realCreateOutbound;
+    const startServer = (async (options: Record<string, unknown>) => {
+      serverOptions.push(options);
+      return { address: "127.0.0.1", port: 9737, connections: () => 3, close: async () => void (closed += 1) };
+    }) as unknown as typeof realStartServer;
 
     const root = await tempRoot();
     // `other` has no key file, so it must be left out of the secret map.
@@ -379,7 +380,7 @@ describe("the real transport wiring", () => {
     const secret = generateSecret();
     await writeFile(join(root, "keys", "rea.key"), `${secret}\n`);
     const logs: string[] = [];
-    const d = deps(root, [], { log: (level, message) => logs.push(`${level}: ${message}`) });
+    const d = deps(root, [], { log: (level, message) => logs.push(`${level}: ${message}`), createOutbound, startServer });
     const handle = await startDaemon(d);
 
     // The pair secret of a configured peer is parsed; a peer without a key file is left out.
@@ -437,6 +438,141 @@ describe("the real transport wiring", () => {
     await handle.stop();
     expect(closed).toBe(2);
     stops.push(handle.stop);
+  });
+});
+
+describe("the bind address", () => {
+  /** Records the Tailscale calls and answers them with a running tailnet. */
+  function tailnetExec(calls: string[]): CliDeps["exec"] {
+    return async (args) => {
+      calls.push(args.join(" "));
+      if (args[0] === "status") return { code: 0, stdout: STATUS_JSON, stderr: "" };
+      if (args[0] === "whois") return { code: 0, stdout: WHOIS_JSON, stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+  }
+
+  async function wiring(root: string, config: unknown, exec: CliDeps["exec"]): Promise<{ serverOptions: Array<Record<string, unknown>>; lines: string[]; code: number }> {
+    await writeFile(join(root, "config.json"), JSON.stringify(config));
+    const serverOptions: Array<Record<string, unknown>> = [];
+    const lines: string[] = [];
+    const d = deps(root, lines, {
+      exec,
+      createOutbound: (() => ({
+        send: async () => ({ outcome: "delivered" }),
+        ask: async () => ({ ok: true, text: "42" }),
+        fetchBlob: async () => {},
+        sent: () => undefined,
+        close: async () => {},
+      })) as unknown as typeof realCreateOutbound,
+      startServer: (async (options: Record<string, unknown>) => {
+        serverOptions.push(options);
+        return { address: String(options["address"]), port: 9737, connections: () => 0, close: async () => {} };
+      }) as unknown as typeof realStartServer,
+    });
+    try {
+      const handle = await startDaemon(d);
+      stops.push(handle.stop);
+      return { serverOptions, lines, code: 0 };
+    } catch {
+      // No tailnet: the daemon refuses to start and must not have opened anything.
+      return { serverOptions, lines, code: 2 };
+    }
+  }
+
+  test("loopback binds 127.0.0.1 and never calls Tailscale", async () => {
+    const root = await tempRoot();
+    const calls: string[] = [];
+    const { serverOptions, code } = await wiring(root, CONFIG, tailnetExec(calls));
+    expect(code).toBe(0);
+    expect(serverOptions[0]?.["address"]).toBe("127.0.0.1");
+    expect(serverOptions[0]?.["whois"]).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  test("tailnet passes the node's own IPv4 and a whois backed by the CLI", async () => {
+    const root = await tempRoot();
+    const calls: string[] = [];
+    const tailnet = { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } };
+    const { serverOptions, code } = await wiring(root, tailnet, tailnetExec(calls));
+    expect(code).toBe(0);
+    expect(serverOptions[0]?.["address"]).toBe("100.64.0.5");
+    expect(calls).toEqual(["wait --timeout=30s", "status --json"]);
+
+    const whoisFn = serverOptions[0]?.["whois"] as (ip: string) => Promise<{ node: string; stableId: string }>;
+    await expect(whoisFn("100.101.102.104")).resolves.toEqual({ node: "rea.tail1234.ts.net", stableId: "nReaCNTRL" });
+    expect(calls.at(-1)).toBe("whois --json 100.101.102.104");
+  });
+
+  test("serve in tailnet mode without a tailnet exits 2 and opens no socket", async () => {
+    const root = await tempRoot();
+    const tailnet = { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } };
+    await writeFile(join(root, "config.json"), JSON.stringify(tailnet));
+    const serverOptions: Array<Record<string, unknown>> = [];
+    const lines: string[] = [];
+    const code = await run(["serve"], deps(root, lines, {
+      exec: async (args) => ({
+        code: 0,
+        stdout: args[0] === "status" ? JSON.stringify({ BackendState: "NoState", Self: { TailscaleIPs: null } }) : "",
+        stderr: "",
+      }),
+      createOutbound: (() => ({
+        send: async () => ({ outcome: "delivered" }),
+        ask: async () => ({ ok: true, text: "42" }),
+        fetchBlob: async () => {},
+        sent: () => undefined,
+        close: async () => {},
+      })) as unknown as typeof realCreateOutbound,
+      startServer: (async (options: Record<string, unknown>) => {
+        serverOptions.push(options);
+        return { address: "x", port: 1, connections: () => 0, close: async () => {} };
+      }) as unknown as typeof realStartServer,
+    }));
+    expect(code).toBe(2);
+    expect(serverOptions).toHaveLength(0);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "unsupported" } });
+    // The lock is released, so the next attempt is not blocked by a daemon that never started.
+    await expect(stat(join(root, "run", "daemon.lock"))).rejects.toThrow();
+  });
+
+  test("a tailnet that is down or has no IPv4 opens no socket", async () => {
+    const noState = await tempRoot();
+    const down: string[] = [];
+    const first = await wiring(noState, { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } }, async (args) => {
+      down.push(args.join(" "));
+      if (args[0] === "status") return { code: 0, stdout: JSON.stringify({ BackendState: "NoState", Self: { TailscaleIPs: null } }), stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    });
+    expect(first.code).toBe(2);
+    expect(first.serverOptions).toHaveLength(0);
+    expect(down).toEqual(["wait --timeout=30s", "status --json"]);
+
+    const noIp = await tempRoot();
+    const second = await wiring(noIp, { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } }, async (args) => ({
+      code: 0,
+      stdout: args[0] === "status" ? JSON.stringify({ BackendState: "Running", Self: { TailscaleIPs: ["fd7a::1"] } }) : "",
+      stderr: "",
+    }));
+    expect(second.code).toBe(2);
+    expect(second.serverOptions).toHaveLength(0);
+
+    // `tailscale wait` itself failing means no tailnet either.
+    const notUp = await tempRoot();
+    const third = await wiring(notUp, { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } }, async () => ({
+      code: 1,
+      stdout: "",
+      stderr: "not running",
+    }));
+    expect(third.code).toBe(2);
+    expect(third.serverOptions).toHaveLength(0);
+
+    // And the CLI missing entirely is `unsupported`, not a crash.
+    const missing = await tempRoot();
+    const fourth = await wiring(missing, { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } }, async () => {
+      throw new PeerBusError("unsupported", "tailscale not found");
+    });
+    expect(fourth.code).toBe(2);
+    expect(fourth.serverOptions).toHaveLength(0);
   });
 });
 
