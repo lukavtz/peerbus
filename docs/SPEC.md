@@ -18,9 +18,9 @@ Three design rules govern everything below.
 
 | Verb | Kind | Behaviour |
 | --- | --- | --- |
-| `say` | `say` | Addressed to a named agent on the receiving machine. Delivered into the live session at the nearest step boundary (`deliverAs: "aside"`, `triggerTurn: true`), without interrupting a tool batch. In plan mode it is added to context. |
+| `say` | `say` | Addressed to a named agent on the receiving machine. Delivered into the live session at the nearest step boundary with `deliverAs: "aside"` and no `triggerTurn`, without interrupting a tool batch. In plan mode it is folded into context. |
 | `ask` | `ask` / `ask.reply` / `ask.deny` | Asks the peer's model through a side turn. The peer's session and history are untouched. Requires consent (see Consent). |
-| `inbox` | `inbox` | Not addressed to an agent. Stays in the spool, never wakes anyone. Drained into context with `deliverAs: "nextTurn"` and no turn trigger. |
+| `inbox` | `inbox` | Not addressed to an agent. Stays in the spool, never wakes anyone. Drained into context with `deliverAs: "nextTurn"` and no `triggerTurn`: append only, no turn starts. |
 
 Tool results are honest: `delivered` (ack received), `duplicate` (ack with `dup: true`),
 `pending` (no ack yet, retries continue), `rejected` (an `error` envelope was received).
@@ -137,13 +137,19 @@ Receiver (`session`) routes by `kind`:
 
 Extension side:
 
-- `say` → `pi.sendMessage(sayPayload(...), { deliverAs: "aside", triggerTurn: true })`;
-  `attribution` is always `"agent"`, never `"user"`. After a successful call, IPC
-  `delivered { ids: [id] }`.
-- `inbox` → `pi.sendMessage(payload, { deliverAs: "nextTurn" })`, no turn trigger.
-  Undelivered mail is drained on `session_start` and on `agent_end`.
-- The extension claims only envelopes whose `agent` is absent or equal to its own agent
-  name; sub-agents (`ctx.agent.kind === "sub"`) claim no mail.
+`pi.sendMessage(payload, options)` reads only `options.triggerTurn` and
+`options.deliverAs`:
+
+- `say` → `pi.sendMessage(sayPayload(...), { deliverAs: "aside" })`, no `triggerTurn`.
+  In the idle branch `aside` starts a turn by itself (unless plan mode, where it folds
+  into context); in the streaming branch it is queued via `queueAside`. `attribution` is
+  `"agent"` unless the payload sets exactly `"user"`, and PeerBus always sets `"agent"`.
+  After a successful call, IPC `delivered { ids: [id] }`.
+- `inbox` → `pi.sendMessage(payload, { deliverAs: "nextTurn" })`, no `triggerTurn`: it
+  appends only and starts no turn. Undelivered mail is drained on `session_start` and on
+  `agent_end` by the primary client only (see Routing).
+- The extension does not filter or claim envelopes itself; it renders what the daemon
+  pushes.
 - Wake budget: `WAKE_BUDGET_PER_HOUR` real wakes per peer in a sliding window; beyond it
   `say` degrades to `nextTurn` without `triggerTurn`. At most `MAX_INJECT_PER_TURN`
   injections per turn; the rest wait for the next turn.
@@ -244,10 +250,28 @@ and consumed atomically before the side turn starts. A consent record cannot be 
 The daemon never touches the UI. The extension shows
 `ctx.ui.confirm("PeerBus", "Агент <peerId> (узел <node>) просит ответить на вопрос вашей моделью, лимит <maxTokens> токенов. Разрешить?")`
 — without the question text. On approval it runs
-`ctx.runEphemeralTurn({ promptText, tools: false, maxTokens, maxContextBytes: ASK_MAX_CONTEXT_BYTES, signal })`
-and replies `reply { id, ok: true, text }`. Missing `runEphemeralTurn` →
-`reply { ok: false, code: "unsupported" }`. A transport that refuses `maxTokens` or
-`tools: false` yields a typed error to the peer, **never a retry without the limit**.
+`ctx.runEphemeralTurn({ promptText, tools: false, maxTokens, maxContextBytes: ASK_MAX_CONTEXT_BYTES, replyMaxBytes, signal })`
+with `tools`, `maxTokens`, `maxContextBytes` and `replyMaxBytes` all passed explicitly,
+and replies `reply { id, ok: true, text }`. `replyText` comes back deduplicated and
+capped by `replyMaxBytes`.
+
+Missing `runEphemeralTurn` → `reply { ok: false, code: "unsupported" }`.
+
+`runEphemeralTurn` throws a plain `Error` for every refusal, and each one maps to a
+`PeerBusCode` sent back to the peer — **never a retry without the cap**:
+
+| Refusal | Code |
+| --- | --- |
+| No active model | `unsupported` |
+| `maxTokens` / `maxContextBytes` not a positive safe integer | `unsupported` |
+| Model "does not support maxTokens for ephemeral turns" | `unsupported` |
+| Model "requires budget thinking and cannot preserve maxTokens" | `unsupported` |
+| Model "does not support tools: false for ephemeral turns because its transport requires native tools" | `unsupported` |
+| Model "cannot support tools: false with historical tool calls" | `unsupported` |
+| "Ephemeral turn context exceeds the configured N-byte limit" | `unsupported` |
+| Provider error | `internal` |
+| "Ephemeral turn ended without a final message" | `internal` |
+
 Audit records id, peer, limits, decision, duration and model — never the question or the
 answer text.
 
@@ -266,9 +290,10 @@ Transport is `node:net`, JSONL frames, limit `IPC_MAX_FRAME_BYTES`. `Bun.serve` 
 `ipcToken` is 32 bytes base64url, rotated on every daemon start.
 
 The first client frame is
-`{"t":"hello","token":"…","agent":"main","sessionId":"…","pid":N}`; the token is compared
-with `timingSafeEqual`. A wrong token gets `{"t":"hello","ok":false,"close":true}` and a
-half-close.
+`{"t":"hello","token":"…","agent":"main","kind":"main","sessionId":"…","pid":N}`, where
+`kind` is `main` or `sub`; the token is compared with `timingSafeEqual`. A wrong token
+gets `{"t":"hello","ok":false,"close":true}` and a half-close. Each accepted `hello`
+registers the client in arrival order (see Routing).
 
 Client → daemon: `say {to, agent?, text, file?}`, `ask {to, text, maxTokens?, timeoutMs?}`,
 `inbox {limit}`, `delivered {ids}`, `status`, `consent {id, allow}`.
@@ -289,6 +314,27 @@ CLI: `serve`, `status`, `pair` (prints `peerbus1:<selfId>:<host>:<port>:<secret>
 `ask <peer> <question> [--max-tokens n]`, `inbox [--limit n]`, `stop`. Everything except
 `serve`, `pair` and `pair-add` goes through the IPC client. Output is one JSON line; exit
 code `0` success, `1` error, `2` no config or no Tailscale.
+
+## Routing
+
+Several OMP sessions may run on one machine at once, so the daemon — not the extension —
+decides who receives a push.
+
+- The daemon keeps the list of connected IPC clients in registration order, each with the
+  `agent` name and the `kind` (`main` | `sub`) from its `hello` frame.
+- For an envelope, the daemon pushes `mail` to exactly **one** client: the lowest
+  registration sequence among clients whose `agent` equals `env.agent`, or, when
+  `env.agent` is absent, the lowest registration sequence among `main` clients. Two
+  clients never receive the same envelope — duplicate injection would spend tokens twice.
+- If the chosen client disconnects before it reports `delivered` for that envelope id, the
+  daemon re-queues the envelope to the next eligible client.
+- `ask.in` is pushed by the same rule; `consent` and `reply` come back from the client
+  that received it.
+- `inbox` and `status` requests are answered for any connected client, but only the
+  primary client — the lowest registration sequence among `main` clients — drains on
+  `session_start` and `agent_end`.
+- The extension does not filter or claim envelopes itself; it renders what the daemon
+  pushes.
 
 ## Limits
 
@@ -418,7 +464,7 @@ export class PeerBusError extends Error { readonly code: PeerBusCode; readonly d
 | `no_session` | No extension session is connected to answer an `ask`. |
 | `consent_denied` | The peer is configured `deny`, or the user refused. |
 | `consent_timeout` | No consent answer within `CONSENT_TIMEOUT_MS`. |
-| `unsupported` | `hop !== 0`, missing config or Tailscale, missing `runEphemeralTurn`. |
+| `unsupported` | `hop !== 0`, missing config or Tailscale, missing `runEphemeralTurn`, or an ephemeral-turn refusal (no model, invalid limit, model cannot honour `maxTokens` or `tools: false`, context over the limit). |
 | `timeout` | Handshake, connect, idle or retry budget exhausted. |
 | `internal` | Unexpected failure, including a non-zero exit from the Tailscale CLI. |
 
@@ -441,14 +487,17 @@ export class PeerBusError extends Error { readonly code: PeerBusCode; readonly d
 4. Through the OMP SDK a `say` envelope produces a `custom_message` entry with
    `customType: "peerbus.mail"`, `attribution: "agent"` and the wrapper, while an `inbox`
    envelope produces an entry without starting a turn.
-5. Under `omp --mode rpc --no-ui`, an `inbox` envelope appears in `get_entries` as
+5. With two connected IPC clients, one envelope produces exactly one `mail` push, to the
+   client the routing rule selects; when that client disconnects before `delivered`, the
+   envelope reaches the next eligible client.
+6. Under `omp --mode rpc --no-ui`, an `inbox` envelope appears in `get_entries` as
    `custom_message`/`peerbus.mail` with no model call.
-6. Benchmarks (ubuntu CI): verify+parse ≥ 5 000 frames/s at 1 KiB; p95 loopback `say`
+7. Benchmarks (ubuntu CI): verify+parse ≥ 5 000 frames/s at 1 KiB; p95 loopback `say`
    delivery < 250 ms; blob ≥ 20 MiB/s; RSS growth over a 256 MiB transfer < 64 MiB; idle
    daemon RSS < 60 MiB; extension `session_start` < 5 ms.
-7. `omp plugin link .` makes `peerbus` visible in `omp plugin list`; `/peerbus` prints a
+8. `omp plugin link .` makes `peerbus` visible in `omp plugin list`; `/peerbus` prints a
    status; the daemon log shows a `daemon.script` that resolves to an existing file.
-8. Manual tailnet checklist: `tailscale up`; a non-empty `tailscale ip -4`; `pair` on A
+9. Manual tailnet checklist: `tailscale up`; a non-empty `tailscale ip -4`; `pair` on A
    and `pair-add <code>` on B; `send <B> "ping"` on A returns `{"outcome":"delivered"}`
    and the message appears in B's transcript; `peerbus_ask` from A returns an answer after
    confirmation on B; with `listen.mode: "tailnet"` and Tailscale down the daemon exits
