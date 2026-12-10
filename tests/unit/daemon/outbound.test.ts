@@ -5,7 +5,7 @@ import { connect, createServer, Socket, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deriveKey } from "../../../src/daemon/auth.ts";
-import { BlobStore } from "../../../src/daemon/blobs.ts";
+import { BlobStore, type BlobLimits } from "../../../src/daemon/blobs.ts";
 import type { Config } from "../../../src/daemon/config.ts";
 import { createOutbound, type Outbound } from "../../../src/daemon/outbound.ts";
 import type { Envelope } from "../../../src/protocol/envelope.ts";
@@ -149,12 +149,13 @@ async function harness(
     ip?: string;
     connect?: (o: { host: string; port: number }) => Socket;
     connectTimeoutMs?: number;
+    blobLimits?: Partial<BlobLimits>;
   } = {},
 ): Promise<Harness> {
   const peer = new FakePeer();
   const port = await peer.start();
   const root = await mkdtemp(join(tmpdir(), "peerbus-outbound-"));
-  const blobs = new BlobStore(root);
+  const blobs = new BlobStore(root, extra.blobLimits);
   const sleeper = new Sleeper();
   const logs: string[] = [];
   const out = createOutbound({
@@ -200,6 +201,25 @@ describe("outbound send", () => {
     sleeper.releaseAll();
     await turn();
     expect(peer.frames).toHaveLength(1);
+  });
+
+  test("a reply for an id nobody is waiting on is ignored", async () => {
+    const { peer, out, logs } = await harness();
+    let conn: Conn | undefined;
+    peer.onFrame = (env, seen) => {
+      conn = seen;
+      seen.send(reply("ack", env.id));
+    };
+    await out.send(PEER, say("m16"), 5_000);
+    conn!.send(reply("ack", "never-sent"));
+    conn!.send(reply("ask.reply", "never-sent", { ok: true, text: "x" }));
+    conn!.send(reply("blob.done", "never-sent", { blob: { sha256: "a".repeat(64), size: 1, name: "n" } }));
+    // An `ack` must carry a replyTo, so the "no replyTo at all" case uses a blob.done, which needs one too: nothing is logged for it.
+    await waitFor(() => logs.filter((line) => line.includes("for unknown id")).length === 2, "the two ignored replies");
+    expect(logs.filter((line) => line.includes("for unknown id"))).toEqual([
+      `${PEER}: ack for unknown id`,
+      `${PEER}: ask.reply for unknown id`,
+    ]);
   });
 
   test("a reply the pending send never asked for is rejected as internal", async () => {
@@ -381,9 +401,9 @@ describe("outbound fetchBlob", () => {
   test("a blob.ok stream is stored under its digest", async () => {
     const { peer, out, blobs } = await harness();
     peer.onFrame = (env, conn) => {
-      conn.send(reply("blob.ok", env.id, { blob }));
+      conn.send(reply("blob.ok", env.replyTo!, { blob }));
       conn.write(bytes);
-      conn.send(reply("blob.done", env.id, { blob }));
+      conn.send(reply("blob.done", env.replyTo!, { blob }));
     };
     await out.fetchBlob(PEER, "env-1", blob);
     expect(await blobs.has(sha256)).toBe(true);
@@ -393,7 +413,7 @@ describe("outbound fetchBlob", () => {
 
   test("a refused fetch rejects with the peer code", async () => {
     const { peer, out } = await harness();
-    peer.onFrame = (env, conn) => conn.send(reply("blob.err", env.id, { error: { code: "blob_unauthorized", message: "no" } }));
+    peer.onFrame = (env, conn) => conn.send(reply("blob.err", env.replyTo!, { error: { code: "blob_unauthorized", message: "no" } }));
     await expect(out.fetchBlob(PEER, "env-2", blob)).rejects.toMatchObject({ code: "blob_unauthorized" });
     await waitFor(() => peer.frames.length === 1, "the request");
   });
@@ -402,9 +422,9 @@ describe("outbound fetchBlob", () => {
     const { peer, out, logs } = await harness();
     const wrong = { ...blob, sha256: createHash("sha256").update("something else").digest("hex") };
     peer.onFrame = (env, conn) => {
-      conn.send(reply("blob.ok", env.id, { blob: wrong }));
+      conn.send(reply("blob.ok", env.replyTo!, { blob: wrong }));
       conn.write(bytes);
-      conn.send(reply("blob.done", env.id, { blob: wrong }));
+      conn.send(reply("blob.done", env.replyTo!, { blob: wrong }));
     };
     await expect(out.fetchBlob(PEER, "env-3", wrong)).rejects.toMatchObject({ code: "blob_corrupt" });
     await waitFor(() => logs.some((line) => line.includes("link closed")), "the link close");
@@ -413,7 +433,7 @@ describe("outbound fetchBlob", () => {
   test("a stream shorter than announced rejects", async () => {
     const { peer, out } = await harness();
     peer.onFrame = (env, conn) => {
-      conn.send(reply("blob.ok", env.id, { blob }));
+      conn.send(reply("blob.ok", env.replyTo!, { blob }));
       conn.write(bytes.subarray(0, 5));
       conn.end();
     };
@@ -441,6 +461,48 @@ describe("outbound fetchBlob", () => {
     await out.close();
     await expect(fetch).rejects.toMatchObject({ code: "internal" });
     await expect(out.fetchBlob(PEER, "env-6", blob)).rejects.toMatchObject({ code: "internal" });
+  });
+
+  test("a second fetch for the same envelope waits for the one in flight", async () => {
+    const { peer, out, blobs } = await harness();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    peer.onFrame = async (env, conn) => {
+      await gate;
+      conn.send(reply("blob.ok", env.replyTo!, { blob }));
+      conn.write(bytes);
+      conn.send(reply("blob.done", env.replyTo!, { blob }));
+    };
+    const first = out.fetchBlob(PEER, "env-7", blob);
+    await waitFor(() => peer.frames.length === 1, "the first request");
+    const second = out.fetchBlob(PEER, "env-7", blob);
+    await turn();
+    expect(peer.frames).toHaveLength(1);
+    release();
+    await Promise.all([first, second]);
+    expect(await blobs.has(sha256)).toBe(true);
+  });
+
+  test("a blob stream arriving in many small pieces is reassembled", async () => {
+    const { peer, out, blobs } = await harness();
+    peer.onFrame = (env, conn) => {
+      conn.send(reply("blob.ok", env.replyTo!, { blob }));
+      for (const byte of bytes) conn.write(Buffer.of(byte));
+      conn.send(reply("blob.done", env.replyTo!, { blob }));
+    };
+    await out.fetchBlob(PEER, "env-8", blob);
+    expect(await readFile(blobs.pathFor(sha256))).toEqual(bytes);
+  });
+
+  test("a store that gives up first fails the fetch with its code", async () => {
+    const { peer, out, logs } = await harness({ blobLimits: { maxBytes: 4 } });
+    peer.onFrame = (env, conn) => {
+      conn.send(reply("blob.ok", env.replyTo!, { blob }));
+      conn.write(bytes);
+      conn.send(reply("blob.done", env.replyTo!, { blob }));
+    };
+    await expect(out.fetchBlob(PEER, "env-9", blob)).rejects.toMatchObject({ code: "blob_too_large" });
+    await waitFor(() => logs.some((line) => line.includes("link closed")), "the link close");
   });
 
   test("a blob-bearing envelope is remembered as sent", async () => {

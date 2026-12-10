@@ -133,7 +133,8 @@ export async function routeEnvelope(options: SessionOptions, env: Envelope): Pro
         return;
       }
       await link.send(reply(self, peer, "ack", env.id, duplicate ? { dup: true } : {}));
-      if (!duplicate) options.onStored?.(env);
+      if (duplicate) return;
+      options.onStored?.(env);
       const blob = env.blob;
       if (blob !== undefined && options.fetchBlob !== undefined && !(await options.blobs.has(blob.sha256))) {
         void options

@@ -416,6 +416,32 @@ describe("peer link limits", () => {
   });
 });
 
+describe("peer link close", () => {
+  test("a socket error closes the link", async () => {
+    const h = await harness();
+    await identified(h);
+    h.socket.destroy(new Error("boom"));
+    await closed(h, "socket error");
+  });
+
+  test("a peer that closes after its last frame still gets that frame handled", async () => {
+    const h = await harness();
+    await writeAll(h.client, encodeFrame(say(), KEY));
+    h.client.end();
+    await waitFor(() => h.envelopes.length === 1, "the frame sent before the half-close");
+    await closed(h, "peer closed");
+  });
+
+  test("closing twice reports one reason", async () => {
+    const h = await harness();
+    await identified(h);
+    h.link.close("first");
+    h.link.close("second");
+    await waitFor(() => h.client.destroyed, "the client socket to end");
+    expect(h.closes).toEqual(["first"]);
+  });
+});
+
 describe("peer link raw bytes", () => {
   const payload = Buffer.concat([Buffer.from("PB/1 rea luxvtz fake mac body\nraw\n"), randomBytes(64)]);
 

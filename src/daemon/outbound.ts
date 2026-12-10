@@ -64,40 +64,38 @@ interface RawSource {
   end(): void;
 }
 
-/** One chunk in flight at most, so a slow disk throttles the socket instead of growing the heap. */
+/**
+ * Hands chunks from the link to the store: `push` returns only after the store took the
+ * previous chunk, so a slow disk throttles the socket instead of growing the heap.
+ */
 function rawSource(): RawSource {
-  let slot: Buffer | undefined;
-  const first = Promise.withResolvers<void>();
-  first.resolve();
-  let free = first;
-  let ready = Promise.withResolvers<void>();
+  const pending: Buffer[] = [];
+  const closed = Promise.withResolvers<void>();
+  const signal = { wake: Promise.withResolvers<void>() };
   let ended = false;
   return {
     chunks: {
       async *[Symbol.asyncIterator]() {
-        for (;;) {
-          const chunk = slot;
-          if (chunk !== undefined) {
-            slot = undefined;
-            free.resolve();
-            yield chunk;
-            continue;
+        try {
+          while (pending.length === 0 && !ended) await signal.wake.promise;
+          while (pending.length > 0) {
+            signal.wake = Promise.withResolvers<void>();
+            yield pending.shift()!;
           }
-          if (ended) return;
-          ready = Promise.withResolvers<void>();
-          await ready.promise;
+        } finally {
+          closed.resolve();
         }
       },
     },
     async push(chunk) {
-      slot = chunk;
-      ready.resolve();
-      await free.promise;
-      free = Promise.withResolvers<void>();
+      const room = signal.wake;
+      pending.push(chunk);
+      room.resolve();
+      await Promise.race([room.promise, closed.promise]);
     },
     end() {
       ended = true;
-      ready.resolve();
+      signal.wake.resolve();
     },
   };
 }
@@ -208,17 +206,23 @@ export function createOutbound(options: OutboundOptions): Outbound {
     const fetch = fetches.get(requestId);
     if (fetch === undefined) {
       log("warn", `${peerId}: blob.ok for unknown id`);
+      link.close("unsolicited blob.ok");
       return;
     }
     const source = rawSource();
     const raw = link.awaitRawBytes(blob.size, source.push);
     void (async () => {
+      // The store reads while the link is still receiving; one that gives up first must not leave the link waiting for a consumer.
+      const stored = blobs.receive(blob.sha256, blob.size, source.chunks, peerId);
+      stored.catch(() => link.close("blob store refused the stream"));
       try {
-        await raw;
+        // Whichever fails first decides the code: the link for a broken stream, the store for a refused one.
+        await Promise.race([raw, stored]);
         source.end();
-        await blobs.receive(blob.sha256, blob.size, source.chunks, peerId);
+        await stored;
         fetch.done.resolve();
       } catch (error) {
+        source.end();
         fetch.done.reject(new PeerBusError(codeOf(error), "blob transfer failed"));
         link.close("blob transfer failed");
       }
@@ -276,11 +280,7 @@ export function createOutbound(options: OutboundOptions): Outbound {
     }
     const attempt: Attempt = { id: env.id, bytes: encodeFrame(env, key), done: Promise.withResolvers<Answer>(), answered: false };
     attempts.set(env.id, attempt);
-    void pump(peerId, attempt).catch((error: unknown) => {
-      attempt.answered = true;
-      attempts.delete(attempt.id);
-      attempt.done.resolve({ kind: "error", code: codeOf(error) });
-    });
+    void pump(peerId, attempt);
     return attempt;
   };
 
@@ -316,6 +316,12 @@ export function createOutbound(options: OutboundOptions): Outbound {
 
     async fetchBlob(peerId, envelopeId, blob) {
       if (closed) throw new PeerBusError("internal", "outbound closed");
+      // The answers carry the envelope id, so that is what a fetch is registered under.
+      const inFlight = fetches.get(envelopeId);
+      if (inFlight !== undefined) {
+        await inFlight.done.promise;
+        return;
+      }
       const link = await open(peerId);
       const request: Envelope = {
         id: randomUUID(),
@@ -328,12 +334,12 @@ export function createOutbound(options: OutboundOptions): Outbound {
       };
       const fetch: Fetch = { done: Promise.withResolvers<void>() };
       fetch.done.promise.catch(() => {});
-      fetches.set(request.id, fetch);
+      fetches.set(envelopeId, fetch);
       try {
         await link.send(request);
         await fetch.done.promise;
       } finally {
-        fetches.delete(request.id);
+        fetches.delete(envelopeId);
       }
     },
 

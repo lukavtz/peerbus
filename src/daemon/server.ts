@@ -104,7 +104,8 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
   };
 
   server.on("connection", (socket: Socket) => {
-    const ip = socket.remoteAddress ?? "unknown";
+    // `remoteAddress` is a string on TCP sockets; anything else is not an address a limit can be keyed by.
+    const ip = typeof socket.remoteAddress === "string" ? socket.remoteAddress : "unknown";
     const now = options.nowMs();
     const times = accepted.get(ip) ?? [];
     while (times.length > 0 && times[0]! <= now - MINUTE_MS) times.shift();
@@ -128,10 +129,11 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         try {
           await identify(socket, peerId);
         } catch (error) {
-          // A mismatch is reported to the MAC-authenticated peer by code; anything else (a failed whois) only drops.
-          if (codeOf(error) === "peer_identity_mismatch") throw error;
+          // The MAC-authenticated peer is told the code; a failed whois is not an answer anyone should see, so it only drops.
+          const code = codeOf(error);
+          if (code === "peer_identity_mismatch" || code === "rate_limited") throw error;
           socket.destroy();
-          throw new PeerBusError(codeOf(error), "connection refused");
+          throw new PeerBusError(code, "connection refused");
         }
         perPeer.set(peerId, (perPeer.get(peerId) ?? 0) + 1);
         links.add(link!);
