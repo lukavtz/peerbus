@@ -247,6 +247,13 @@ and consumed atomically before the side turn starts. A consent record cannot be 
 - No connected session → `ask.deny { code: "no_session" }`.
 - No answer within `CONSENT_TIMEOUT_MS` → `ask.deny { code: "consent_timeout" }`.
 
+**`question` IS carried in `ask.in`, and it must never appear in the consent dialog, in a
+log line, or in an error detail.** The session needs the text to answer it, so the frame
+carries it — as untrusted data, bound by `questionSha256`, which is what the grant binds
+to. The consent dialog shows only the peer id, the node and the token limit. The audit
+line carries the id, the peer, the limits, the decision and the duration — never the
+text.
+
 The daemon never touches the UI. The extension shows
 `ctx.ui.confirm("PeerBus", "Агент <peerId> (узел <node>) просит ответить на вопрос вашей моделью, лимит <maxTokens> токенов. Разрешить?")`
 — without the question text. On approval it runs
@@ -299,8 +306,12 @@ Client → daemon: `say {to, agent?, text, file?}`, `ask {to, text, maxTokens?, 
 `inbox {limit}`, `delivered {ids}`, `status`, `consent {id, allow}`.
 
 Daemon → client: `welcome {self, peers}`, `mail {envelope}`,
-`ask.in {id, from, maxTokens, consentRequired, questionSha256}`, `reply {id, ok, text?, code?}`,
+`ask.in {id, from, maxTokens, consentRequired, question, questionSha256}`, `reply {id, ok, text?, code?}`,
 `inbox.items {items, scanned, truncated}`, `status {…}`, `error {code, message}`.
+
+`ask.in.question` carries the asker's text (`env.text ?? ""`) as untrusted data for the
+session to answer: without it the receiving session cannot answer at all. It is bound by
+`questionSha256` and never shown or logged (see Consent).
 
 Blobs never travel over IPC — only a local path and a hash.
 

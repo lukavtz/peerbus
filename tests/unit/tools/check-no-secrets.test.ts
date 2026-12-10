@@ -48,18 +48,43 @@ test("fails on a tailscale key without printing it", async () => {
   expect(out).not.toContain("ABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
 });
 
-test("fails on a 43-character base64url run outside fixtures", async () => {
-  const root = fixture({ "src/a.ts": `const k = "${"a".repeat(43)}";\n` });
+test("fails on a 43-character mixed-case base64url token outside fixtures", async () => {
+  const token = `A${"b".repeat(20)}C${"d".repeat(21)}`;
+  const root = fixture({ "src/a.ts": `const k = "${token}";\n` });
   const { code, out } = await run(root);
   expect(code).toBe(1);
   expect(out).toContain("src/a.ts:1: base64url-secret");
+  expect(out).not.toContain(token);
 });
 
-test("allows a 43-character base64url run inside tests/fixtures", async () => {
-  const root = fixture({ "tests/fixtures/key.txt": `${"a".repeat(43)}\n` });
+test("allows a 43-character token run inside tests/fixtures", async () => {
+  const root = fixture({ "tests/fixtures/key.txt": `A${"b".repeat(20)}C${"d".repeat(21)}\n` });
   const { code, out } = await run(root);
   expect(code).toBe(0);
   expect(out).toContain("secret scan ok");
+});
+
+test("allows a 64-character lowercase hex digest", async () => {
+  const digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+  const root = fixture({ "src/a.ts": `const sha = "${digest}";\n` });
+  const { code, out } = await run(root);
+  expect(code).toBe(0);
+  expect(out).toContain("secret scan ok");
+});
+
+test("allows a 43-character run of one repeated character", async () => {
+  const root = fixture({ "src/a.ts": `const NONE = "${"0".repeat(43)}";\n` });
+  const { code, out } = await run(root);
+  expect(code).toBe(0);
+  expect(out).toContain("secret scan ok");
+});
+
+test("fails on a hex digest with base64url-only separators", async () => {
+  const token = `${"a".repeat(42)}_`;
+  const root = fixture({ "src/a.ts": `const k = "${token}";\n` });
+  const { code, out } = await run(root);
+  expect(code).toBe(1);
+  expect(out).toContain("src/a.ts:1: base64url-secret");
 });
 
 test("skips files with a NUL byte in the first 8192 bytes", async () => {

@@ -18,8 +18,20 @@ const PATTERNS = [
   ["github-token", /gh[o]_/],
   ["github-token", /github[_]pat_/],
   ["private-key-block", /[-]{5}BEGIN/],
-  ["base64url-secret", /[A-Za-z0-9_-]{43,}/],
 ];
+
+const BASE64URL_RUN = /[A-Za-z0-9_-]{43,}/g;
+// Content addressing is a core primitive here: lowercase hex digests and single-character
+// sentinels are ids and padding, not credentials. Everything else that long is token-shaped.
+const HEX_DIGEST = /^[0-9a-f]+$/;
+const REPEATED_CHAR = /^(.)\1*$/;
+
+function hasTokenRun(line) {
+  for (const [run] of line.matchAll(BASE64URL_RUN)) {
+    if (!HEX_DIGEST.test(run) && !REPEATED_CHAR.test(run)) return true;
+  }
+  return false;
+}
 
 const findings = [];
 try {
@@ -42,9 +54,9 @@ try {
         .split("\n")
         .forEach((line, index) => {
           for (const [name, pattern] of PATTERNS) {
-            if (name === "base64url-secret" && inFixtures) continue;
             if (pattern.test(line)) findings.push(`${rel}:${index + 1}: ${name}`);
           }
+          if (!inFixtures && hasTokenRun(line)) findings.push(`${rel}:${index + 1}: base64url-secret`);
         });
     }
   }
