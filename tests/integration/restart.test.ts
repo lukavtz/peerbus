@@ -8,8 +8,11 @@ import { saveConfig } from "../../src/daemon/config.ts";
 import { startDaemon, type DaemonHandle } from "../../src/daemon/main.ts";
 import type { Envelope } from "../../src/protocol/envelope.ts";
 import { encodeFrame } from "../../src/protocol/frame.ts";
-import { MAX_TEXT_BYTES, SPOOL_COMPACT_BYTES } from "../../src/protocol/limits.ts";
+import { MAX_TEXT_BYTES } from "../../src/protocol/limits.ts";
 import { startCluster, type Cluster } from "./helpers/nodes.ts";
+
+/** The journal size this test compacts at; the production threshold is 8 MiB, far too slow to fill. */
+const COMPACT_BYTES = 65_536;
 
 let cluster: Cluster | undefined;
 const localRoots: string[] = [];
@@ -75,7 +78,9 @@ describe("a daemon that restarts over the same root", () => {
   });
 
   test("keeps the undelivered envelopes across a restart after compaction", async () => {
-    cluster = await startCluster();
+    // A lowered compaction threshold: the same `compact()` code path, reached with a handful of
+    // appends instead of the ~8 MiB journal the production threshold needs.
+    cluster = await startCluster({ spoolLimits: { compactBytes: COMPACT_BYTES } });
     const b = cluster.node("b");
     const heavy = "x".repeat(MAX_TEXT_BYTES);
     const kept = [randomUUID(), randomUUID()];
@@ -83,13 +88,9 @@ describe("a daemon that restarts over the same root", () => {
     await b.spool.append({ id: kept[1]!, kind: "inbox", from: "a", to: "b", hop: 0, text: "kept two" }, cluster.now());
 
     // A fixed count, not a size poll: nothing may stat the journal while `compact()` may be
-    // rewriting it, so the fill is sized up front. The filler ids are never asserted.
-    // This fill costs two fsyncs per append, which is why the test carries an explicit timeout:
-    // under the 5 s default a loaded runner times out mid-fill, and the `ENOENT` that surfaced in
-    // CI came from the aborted loop stat-ing a root that cleanup had already removed. It goes away
-    // with a small `compactBytes`.
-    const filler = Math.ceil(SPOOL_COMPACT_BYTES / MAX_TEXT_BYTES) + 1;
-    for (let i = 0; i < filler; i++) {
+    // rewriting it, so the fill is sized up front. Two heavy envelopes are already past the
+    // threshold; the filler ids are never asserted.
+    for (let i = 0; i < 3; i++) {
       await b.spool.append({ id: randomUUID(), kind: "inbox", from: "a", to: "b", hop: 0, text: heavy }, cluster.now());
     }
 
@@ -107,7 +108,7 @@ describe("a daemon that restarts over the same root", () => {
     expect(ids(after.items)).toEqual(ids(compacted.items));
     expect(ids(after.items)).toContain(kept[0]!);
     expect(ids(after.items)).toContain(kept[1]!);
-  }, 60_000);
+  });
 
   test("reclaims blob space at startup, dropping the least recently used unpinned blob", async () => {
     // A quota small enough to evict: the cluster boots the real 4 GiB store, where gc removes nothing.
