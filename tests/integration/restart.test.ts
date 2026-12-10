@@ -82,9 +82,12 @@ describe("a daemon that restarts over the same root", () => {
     await b.spool.append({ id: kept[0]!, kind: "inbox", from: "a", to: "b", hop: 0, text: "kept one" }, cluster.now());
     await b.spool.append({ id: kept[1]!, kind: "inbox", from: "a", to: "b", hop: 0, text: "kept two" }, cluster.now());
 
-    // A fixed count, not a size poll: `compact()` replaces the journal through a temp file and a
-    // rename, and on Windows that rename has a window where the old file is already gone, so a
-    // concurrent `stat` of the path can see ENOENT. The filler ids are never asserted.
+    // A fixed count, not a size poll: nothing may stat the journal while `compact()` may be
+    // rewriting it, so the fill is sized up front. The filler ids are never asserted.
+    // This fill costs two fsyncs per append, which is why the test carries an explicit timeout:
+    // under the 5 s default a loaded runner times out mid-fill, and the `ENOENT` that surfaced in
+    // CI came from the aborted loop stat-ing a root that cleanup had already removed. It goes away
+    // with a small `compactBytes`.
     const filler = Math.ceil(SPOOL_COMPACT_BYTES / MAX_TEXT_BYTES) + 1;
     for (let i = 0; i < filler; i++) {
       await b.spool.append({ id: randomUUID(), kind: "inbox", from: "a", to: "b", hop: 0, text: heavy }, cluster.now());
@@ -104,7 +107,7 @@ describe("a daemon that restarts over the same root", () => {
     expect(ids(after.items)).toEqual(ids(compacted.items));
     expect(ids(after.items)).toContain(kept[0]!);
     expect(ids(after.items)).toContain(kept[1]!);
-  });
+  }, 60_000);
 
   test("reclaims blob space at startup, dropping the least recently used unpinned blob", async () => {
     // A quota small enough to evict: the cluster boots the real 4 GiB store, where gc removes nothing.
