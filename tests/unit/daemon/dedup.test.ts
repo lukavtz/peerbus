@@ -58,6 +58,57 @@ describe("Dedup", () => {
     expect(dedup.size).toBe(1);
   });
 
+  test("a claim in flight is not seen, and a concurrent append mirrors the winner", async () => {
+    const gate = Promise.withResolvers<void>();
+    const dedup = new Dedup(root, {
+      write: async (path, data) => {
+        await gate.promise;
+        await appendDurable(path, data);
+      },
+    });
+
+    const first = dedup.append("x", "say", 1_000);
+    let settled = false;
+    const second = dedup.append("x", "say", 1_000).then((stored) => {
+      settled = true;
+      return stored;
+    });
+    await Promise.resolve();
+
+    expect(dedup.has("x")).toBe(false);
+    expect(settled).toBe(false);
+    gate.resolve();
+
+    expect(await first).toBe(true);
+    expect(await second).toBe(false);
+    expect(dedup.has("x")).toBe(true);
+    expect(await seenLines()).toEqual([JSON.stringify({ id: "x", kind: "say", receivedAt: 1_000 })]);
+  });
+
+  test("a waiter takes its own turn when the winner's write failed", async () => {
+    const gate = Promise.withResolvers<void>();
+    let attempts = 0;
+    const dedup = new Dedup(root, {
+      write: async (path, data) => {
+        attempts += 1;
+        if (attempts === 1) {
+          await gate.promise;
+          throw new Error("disk full");
+        }
+        await appendDurable(path, data);
+      },
+    });
+
+    const first = dedup.append("x", "say", 1_000);
+    const second = dedup.append("x", "say", 1_000);
+    gate.resolve();
+
+    await expect(first).rejects.toThrow("disk full");
+    expect(await second).toBe(true);
+    expect(dedup.has("x")).toBe(true);
+    expect(await seenLines()).toEqual([JSON.stringify({ id: "x", kind: "say", receivedAt: 1_000 })]);
+  });
+
   test("a rejected durable write releases the reservation", async () => {
     const dedup = new Dedup(root, {
       write: () => Promise.reject(new Error("disk")),

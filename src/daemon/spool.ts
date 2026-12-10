@@ -9,6 +9,7 @@ import { appendDurable, parseRecord, readLines, touchFile, type Dedup } from "./
 export interface SpoolLimits {
   readonly maxUndelivered?: number;
   readonly maxBytes?: number;
+  readonly compactBytes?: number;
 }
 
 const KEEP_DELIVERED = 1000;
@@ -48,9 +49,13 @@ export class Spool {
   readonly #dedup: Dedup;
   readonly #maxUndelivered: number;
   readonly #maxBytes: number;
+  readonly #compactBytes: number;
   #entries: Entry[] | undefined;
+  #indexing: Promise<Entry[]> | undefined;
   #byId = new Map<string, Entry>();
   #scanned = 0;
+  /** id → outcome of the append that claimed it, from the dedup line to the inbox line. */
+  #inflight = new Map<string, Promise<{ duplicate: boolean }>>();
 
   constructor(root: string, dedup: Dedup, limits: SpoolLimits = {}) {
     this.#dir = join(root, "spool");
@@ -62,11 +67,27 @@ export class Spool {
     this.#dedup = dedup;
     this.#maxUndelivered = limits.maxUndelivered ?? MAX_UNDELIVERED;
     this.#maxBytes = limits.maxBytes ?? SPOOL_MAX_BYTES;
+    this.#compactBytes = limits.compactBytes ?? SPOOL_COMPACT_BYTES;
   }
 
   async append(env: Envelope, nowMs: number): Promise<{ duplicate: boolean }> {
-    if (this.#dedup.has(env.id)) return { duplicate: true };
+    // The index reconciles the dedup set against what was stored, so it comes before the fast path.
     const entries = await this.#index();
+    // No await from the lookup to the claim: a second append must see the first one's claim, not miss it.
+    const winner = this.#inflight.get(env.id);
+    // A claim is not a stored envelope: mirror the append holding this id, and take our own turn when it failed.
+    if (winner !== undefined) {
+      if (await winner.then(() => true, () => false)) return { duplicate: true };
+      return this.append(env, nowMs);
+    }
+    // Seen, or already in the journal with its dedup line torn away: either way it is stored.
+    if (this.#dedup.has(env.id) || this.#byId.has(env.id)) return { duplicate: true };
+    const claim = this.#store(env, entries, nowMs).finally(() => this.#inflight.delete(env.id));
+    this.#inflight.set(env.id, claim);
+    return claim;
+  }
+
+  async #store(env: Envelope, entries: Entry[], nowMs: number): Promise<{ duplicate: boolean }> {
     let unread = 0;
     for (const entry of entries) if (!entry.delivered) unread += 1;
     if (unread >= this.#maxUndelivered || (await this.#dirBytes()) > this.#maxBytes) {
@@ -121,7 +142,7 @@ export class Spool {
   async compact(nowMs: number): Promise<boolean> {
     const entries = await this.#index();
     const { size } = await stat(this.#inbox);
-    if (size <= SPOOL_COMPACT_BYTES) return false;
+    if (size <= this.#compactBytes) return false;
     const kept = [
       ...entries.filter((entry) => !entry.delivered),
       ...entries.filter((entry) => entry.delivered).slice(-KEEP_DELIVERED),
@@ -147,6 +168,12 @@ export class Spool {
   /** Reads both journals once; every later mutation is applied to the cached index. */
   async #index(): Promise<Entry[]> {
     if (this.#entries !== undefined) return this.#entries;
+    // Concurrent callers share one build: two passes would each reconcile the dedup set.
+    this.#indexing ??= this.#build().finally(() => (this.#indexing = undefined));
+    return this.#indexing;
+  }
+
+  async #build(): Promise<Entry[]> {
     const delivered = await this.#deliveredIds();
     const entries: Entry[] = [];
     const byId = new Map<string, Entry>();
@@ -155,13 +182,21 @@ export class Spool {
       scanned += 1;
       const record = parseInbox(line);
       if (record === undefined) continue;
+      // One envelope per id: a journal line repeated by a crash must never be injected twice.
+      if (byId.has(record.id)) continue;
       record.delivered = delivered.has(record.id);
       entries.push(record);
-      if (!byId.has(record.id)) byId.set(record.id, record);
+      byId.set(record.id, record);
     }
     this.#entries = entries;
     this.#byId = byId;
     this.#scanned = scanned;
+    // A crash between the two fsyncs leaves an id durably seen with nothing stored; without this the
+    // sender's retry would be acked as a duplicate and the envelope lost for good. A delivery receipt
+    // proves the envelope was stored, so compaction dropping its journal line keeps the dedup entry.
+    for (const id of this.#dedup.ids()) {
+      if (!byId.has(id) && !delivered.has(id)) await this.#dedup.forget(id);
+    }
     return entries;
   }
 

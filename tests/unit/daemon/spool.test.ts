@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Dedup } from "../../../src/daemon/dedup.ts";
+import { Dedup, appendDurable } from "../../../src/daemon/dedup.ts";
 import { Spool } from "../../../src/daemon/spool.ts";
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError } from "../../../src/protocol/errors.ts";
@@ -78,6 +78,103 @@ describe("Spool", () => {
 
     const fresh = await openSpool();
     expect(await fresh.undelivered(10)).toEqual({ items: [env], scanned: 1, truncated: false });
+  });
+
+  test("a concurrent append is not answered duplicate while the first one is in flight", async () => {
+    const gate = Promise.withResolvers<void>();
+    let attempts = 0;
+    const dedup = new Dedup(root, {
+      write: async (path, data) => {
+        attempts += 1;
+        if (attempts === 1) {
+          await gate.promise;
+          throw new Error("disk full");
+        }
+        await appendDurable(path, data);
+      },
+    });
+    await dedup.load(0);
+    const spool = new Spool(root, dedup);
+    const env = envelope("a");
+
+    const first = spool.append(env, 1_000);
+    let settled = false;
+    const second = spool.append(env, 1_000).then((result) => {
+      settled = true;
+      return result;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(await inboxLines()).toHaveLength(0);
+    gate.resolve();
+
+    await expect(first).rejects.toThrow("disk full");
+    expect(await second).toEqual({ duplicate: false });
+    expect(await inboxLines()).toHaveLength(1);
+    expect(await spool.undelivered(10)).toEqual({ items: [env], scanned: 1, truncated: false });
+  });
+
+  test("a concurrent append of an id the first one stores is a duplicate", async () => {
+    const gate = Promise.withResolvers<void>();
+    const dedup = new Dedup(root, {
+      write: async (path, data) => {
+        await gate.promise;
+        await appendDurable(path, data);
+      },
+    });
+    await dedup.load(0);
+    const spool = new Spool(root, dedup);
+    const env = envelope("a");
+
+    const first = spool.append(env, 1_000);
+    let settled = false;
+    const second = spool.append(env, 1_000).then((result) => {
+      settled = true;
+      return result;
+    });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    gate.resolve();
+
+    expect(await first).toEqual({ duplicate: false });
+    expect(await second).toEqual({ duplicate: true });
+    expect(await inboxLines()).toHaveLength(1);
+    expect(await seenLines()).toHaveLength(1);
+  });
+
+  test("an id seen with nothing stored is stored by the next append", async () => {
+    await writeFile(seenPath(), `${JSON.stringify({ id: "orphan", kind: "inbox", receivedAt: 1 })}\n`);
+    const spool = await openSpool();
+    const env = envelope("orphan");
+
+    expect(await spool.append(env, 2_000)).toEqual({ duplicate: false });
+
+    expect(await inboxLines()).toEqual([JSON.stringify({ id: "orphan", receivedAt: 2_000, envelope: env })]);
+    expect(await spool.undelivered(10)).toEqual({ items: [env], scanned: 1, truncated: false });
+    expect(await seenLines()).toEqual([
+      JSON.stringify({ id: "orphan", kind: "inbox", receivedAt: 1 }),
+      JSON.stringify({ id: "orphan", released: true }),
+      JSON.stringify({ id: "orphan", kind: "say", receivedAt: 2_000 }),
+    ]);
+  });
+
+  test("an id whose envelope was compacted away keeps its dedup entry through a delivery receipt", async () => {
+    await writeFile(seenPath(), `${JSON.stringify({ id: "gone", kind: "say", receivedAt: 1 })}\n`);
+    await writeFile(deliveredPath(), `${JSON.stringify({ id: "gone", deliveredAt: 2, sessionId: "s" })}\n`);
+    const spool = await openSpool();
+
+    expect(await spool.append(envelope("gone"), 3_000)).toEqual({ duplicate: true });
+
+    expect(await inboxLines()).toHaveLength(0);
+  });
+
+  test("a journal line repeated by a crash is delivered once and both lines are scanned", async () => {
+    const line = JSON.stringify({ id: "a", receivedAt: 1, envelope: envelope("a") });
+    await writeFile(inboxPath(), `${line}\n${line}\n`);
+    const spool = await openSpool();
+
+    expect(await spool.undelivered(10)).toEqual({ items: [envelope("a")], scanned: 2, truncated: false });
+    expect(await spool.append(envelope("a"), 2_000)).toEqual({ duplicate: true });
   });
 
   test("a failed inbox write releases the id so a retry is stored", async () => {
@@ -291,6 +388,44 @@ describe("Spool", () => {
     });
     expect(await spool.find("d0")).toBeUndefined();
     expect(await spool.find("d1")).toEqual(envelope("d1"));
+  });
+
+  test("compact follows the compactBytes seam", async () => {
+    const delivered = Array.from({ length: 1_001 }, (_, index) => `d${index}`);
+    await writeFile(
+      inboxPath(),
+      [...delivered, "u1", "u2"]
+        .map((id, index) => JSON.stringify({ id, receivedAt: index, envelope: envelope(id) }))
+        .join("\n") + "\n",
+    );
+    await writeFile(
+      deliveredPath(),
+      delivered.map((id, index) => JSON.stringify({ id, deliveredAt: index, sessionId: "s" })).join("\n") + "\n",
+    );
+    const size = (await stat(inboxPath())).size;
+    expect(size).toBeGreaterThan(65_536);
+    const spool = await openSpool({ compactBytes: 65_536 });
+
+    expect(await spool.compact(3_000)).toBe(true);
+
+    const ids = (await inboxLines()).map((line) => JSON.parse(line).id as string);
+    expect(ids).toHaveLength(1_002);
+    expect(ids.slice(0, 2)).toEqual(["u1", "u2"]);
+    expect(ids.slice(2)).toEqual(delivered.slice(1));
+    expect(await spool.undelivered(10)).toEqual({
+      items: [envelope("u1"), envelope("u2")],
+      scanned: 1_002,
+      truncated: false,
+    });
+    expect(await spool.find("d0")).toBeUndefined();
+  });
+
+  test("compact stays below a compactBytes threshold above the journal size", async () => {
+    const spool = await openSpool({ compactBytes: 65_536 });
+    await spool.append(envelope("a"), 1_000);
+
+    expect(await spool.compact(2_000)).toBe(false);
+    expect(await inboxLines()).toHaveLength(1);
   });
 
   test("compact drops malformed lines", async () => {
