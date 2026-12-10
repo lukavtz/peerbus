@@ -80,6 +80,8 @@ export interface DaemonDeps {
   gcIntervalMs: number;
   /** Injected by tests, which need a store with a small quota or a full disk. */
   createBlobStore?: (root: string) => BlobStore;
+  /** Test seam: a spool with non-default limits. */
+  createSpool?: (root: string, dedup: Dedup) => Spool;
   /** Injected by tests; `serve` uses the real transport when it is absent. */
   openTransport?: (hooks: TransportHooks) => Promise<Transport>;
   /** Injected by tests; `serve` loads the real outbound queue when it is absent. */
@@ -205,7 +207,7 @@ export async function startDaemon(deps: DaemonDeps): Promise<DaemonHandle> {
   const nowMs = deps.nowMs;
   const dedup = new Dedup(paths.root);
   await dedup.load(nowMs());
-  const spool = new Spool(paths.root, dedup);
+  const spool = deps.createSpool?.(paths.root, dedup) ?? new Spool(paths.root, dedup);
   const blobs = deps.createBlobStore?.(paths.root) ?? new BlobStore(paths.root);
   const lifecycle = new Lifecycle(paths.root, nowMs, deps.scheduler);
   await lifecycle.acquire();

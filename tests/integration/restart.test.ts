@@ -77,18 +77,23 @@ describe("a daemon that restarts over the same root", () => {
   test("keeps the undelivered envelopes across a restart after compaction", async () => {
     cluster = await startCluster();
     const b = cluster.node("b");
-    const journal = join(b.root, "spool", "inbox.jsonl");
     const heavy = "x".repeat(MAX_TEXT_BYTES);
     const kept = [randomUUID(), randomUUID()];
     await b.spool.append({ id: kept[0]!, kind: "inbox", from: "a", to: "b", hop: 0, text: "kept one" }, cluster.now());
     await b.spool.append({ id: kept[1]!, kind: "inbox", from: "a", to: "b", hop: 0, text: "kept two" }, cluster.now());
 
-    // Fill the journal past the compaction threshold; the filler ids are never asserted.
-    while ((await stat(journal)).size <= SPOOL_COMPACT_BYTES) {
+    // A fixed count, not a size poll: `compact()` replaces the journal through a temp file and a
+    // rename, and on Windows that rename has a window where the old file is already gone, so a
+    // concurrent `stat` of the path can see ENOENT. The filler ids are never asserted.
+    const filler = Math.ceil(SPOOL_COMPACT_BYTES / MAX_TEXT_BYTES) + 1;
+    for (let i = 0; i < filler; i++) {
       await b.spool.append({ id: randomUUID(), kind: "inbox", from: "a", to: "b", hop: 0, text: heavy }, cluster.now());
     }
 
     expect(await b.spool.compact(cluster.now())).toBe(true);
+    // Read only after compaction has resolved: every entry here is undelivered, so the rewrite
+    // keeps them all and the journal is back in place, non-empty.
+    expect((await stat(join(b.root, "spool", "inbox.jsonl"))).size).toBeGreaterThan(0);
     const compacted = await cluster.drain(b);
     expect(compacted.truncated).toBe(false);
     expect(ids(compacted.items).slice(0, 2)).toEqual(kept);
