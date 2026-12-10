@@ -17,6 +17,8 @@ import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError } from "../../../src/protocol/errors.ts";
 import { generateSecret } from "../../../src/daemon/auth.ts";
 import { BlobStore } from "../../../src/daemon/blobs.ts";
+import { Dedup } from "../../../src/daemon/dedup.ts";
+import { Spool } from "../../../src/daemon/spool.ts";
 import type { createOutbound as realCreateOutbound } from "../../../src/daemon/outbound.ts";
 import type { startServer as realStartServer } from "../../../src/daemon/server.ts";
 import { IpcClient } from "../../../src/shared/ipc-client.ts";
@@ -447,6 +449,75 @@ describe("the real transport wiring", () => {
     await handle.stop();
     expect(closed).toBe(2);
     stops.push(handle.stop);
+  });
+});
+
+describe("the spool seam", () => {
+  test("createSpool is used instead of the default and that one instance reaches the server and the IPC deps", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const calls: Array<{ root: string; dedup: Dedup }> = [];
+    const spool = new Spool(root, new Dedup(root));
+    const serverOptions: Array<Record<string, unknown>> = [];
+    const d = deps(root, [], {
+      createSpool: (spoolRoot, dedup) => {
+        calls.push({ root: spoolRoot, dedup });
+        return spool;
+      },
+      startServer: (async (options: Record<string, unknown>) => {
+        serverOptions.push(options);
+        return { address: "127.0.0.1", port: 9737, connections: () => 0, close: async () => {} };
+      }) as unknown as typeof realStartServer,
+      createOutbound: (() => ({
+        send: async () => ({ outcome: "delivered" }),
+        ask: async () => ({ ok: true, text: "42" }),
+        fetchBlob: async () => {},
+        sent: () => undefined,
+        close: async () => {},
+      })) as unknown as typeof realCreateOutbound,
+    });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+
+    // The factory ran once, with the daemon root and a dedup that indexes that root.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.root).toBe(root);
+    expect(calls[0]?.dedup).toBeInstanceOf(Dedup);
+
+    // The very same object is what the transport works on.
+    expect(serverOptions[0]?.["spool"]).toBe(spool);
+
+    // So is the IPC mailbox: an envelope read back through a session comes from the injected spool.
+    const ready = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcPath: string; ipcToken: string };
+    await spool.append({ id: "m1", kind: "inbox", from: "rea", to: "luxvtz", hop: 0, text: "hi" }, 1_700_000_000_000);
+    const client = new IpcClient(ready.ipcPath, ready.ipcToken, { agent: "main", kind: "main", sessionId: "s1", pid: 7 });
+    await client.connect();
+    const answer = await client.request({ t: "inbox", limit: 5 }, 2_000);
+    expect(answer).toMatchObject({ t: "inbox.items", scanned: 1 });
+    expect((answer as Extract<IpcFrame, { t: "inbox.items" }>).items.map((item) => item.envelope.id)).toEqual(["m1"]);
+    client.close();
+  });
+
+  test("without the seam the daemon builds its own spool", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const serverOptions: Array<Record<string, unknown>> = [];
+    const d = deps(root, [], {
+      startServer: (async (options: Record<string, unknown>) => {
+        serverOptions.push(options);
+        return { address: "127.0.0.1", port: 9737, connections: () => 0, close: async () => {} };
+      }) as unknown as typeof realStartServer,
+      createOutbound: (() => ({
+        send: async () => ({ outcome: "delivered" }),
+        ask: async () => ({ ok: true, text: "42" }),
+        fetchBlob: async () => {},
+        sent: () => undefined,
+        close: async () => {},
+      })) as unknown as typeof realCreateOutbound,
+    });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+    expect(serverOptions[0]?.["spool"]).toBeInstanceOf(Spool);
   });
 });
 

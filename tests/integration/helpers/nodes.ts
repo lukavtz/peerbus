@@ -11,7 +11,7 @@ import type { DaemonInfo } from "../../../src/daemon/lifecycle.ts";
 import { startDaemon, type DaemonHandle } from "../../../src/daemon/main.ts";
 import { createOutbound, type Outbound, type SendOutcome } from "../../../src/daemon/outbound.ts";
 import { startServer, type RunningServer } from "../../../src/daemon/server.ts";
-import type { Spool } from "../../../src/daemon/spool.ts";
+import { Spool, type SpoolLimits } from "../../../src/daemon/spool.ts";
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import type { PeerBusCode } from "../../../src/protocol/errors.ts";
 import { decodeFrame, encodeFrame } from "../../../src/protocol/frame.ts";
@@ -97,6 +97,8 @@ export interface ClusterOptions {
    * ack it was waiting for.
    */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Non-default spool limits for every node; a test that must reach compaction quickly lowers the threshold. */
+  readonly spoolLimits?: SpoolLimits;
 }
 
 export interface Cluster {
@@ -240,6 +242,8 @@ export async function startCluster(options: ClusterOptions = {}): Promise<Cluste
       // Delivery deadlines and the idle exit never fire on their own; tests move time through the clock.
       scheduler: { setTimeout: () => ({ cancel: () => {} }) },
       idleExitMs: 60_000,
+      // Only when a test asks for it: the real limits stay the production ones.
+      ...(options.spoolLimits === undefined ? {} : { createSpool: (dir, dedup) => new Spool(dir, dedup, options.spoolLimits) }),
       createOutbound: (outboundOptions) => {
         const build = (): Outbound => createOutbound({ ...outboundOptions, sleep });
         let current = build();
