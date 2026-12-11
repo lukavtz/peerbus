@@ -313,11 +313,20 @@ Client → daemon: `say {to, agent?, text, file?}`, `ask {to, text, maxTokens?, 
 
 Daemon → client: `welcome {self, peers}`, `mail {envelope}`,
 `ask.in {id, from, maxTokens, consentRequired, question, questionSha256}`, `reply {id, ok, text?, code?}`,
-`inbox.items {items, scanned, truncated}`, `status {…}`, `error {code, message}`.
+`inbox.items {id?, items, scanned, truncated, skipped: [{id, agent}]}`, `status {…}`, `error {code, message}`.
 
 `ask.in.question` carries the asker's text (`env.text ?? ""`) as untrusted data for the
 session to answer: without it the receiving session cannot answer at all. It is bound by
 `questionSha256` and never shown or logged (see Consent).
+
+`inbox.items.skipped` lists envelopes that exist in the spool, are still undelivered, and
+that this client may not read — either addressed to another agent, or already queued for
+a live session. It carries ids and agent names only: no envelope text, no blob path. It
+exists so that an empty `items` is never ambiguous: `scanned: 0` with an empty `skipped`
+means a verified empty spool, while `scanned: N` with entries in `skipped` means the mail
+exists and belongs to someone else. A skipped envelope is never added to the client's
+handed set, so that client cannot mark it delivered; the routing invariant is unchanged —
+one push, to the client whose `agent` equals `env.agent` (see Routing).
 
 Blobs never travel over IPC — only a local path and a hash.
 
@@ -331,6 +340,10 @@ CLI: `serve`, `status`, `pair` (prints `peerbus1:<selfId>:<host>:<port>:<secret>
 `ask <peer> <question> [--max-tokens n]`, `inbox [--limit n]`, `stop`. Everything except
 `serve`, `pair` and `pair-add` goes through the IPC client. Output is one JSON line; exit
 code `0` success, `1` error, `2` no config or no Tailscale.
+
+`inbox` output carries `items`, `scanned`, `truncated`, `skipped` and a human summary
+`addressed`, e.g. `"addressed": ["2 envelopes addressed to agent main"]`; it sends
+`delivered` for `items` only, never for `skipped`.
 
 ## Routing
 
