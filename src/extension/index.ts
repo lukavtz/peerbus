@@ -63,12 +63,20 @@ export default function peerbus(pi: ExtensionAPI, overrides: Partial<PeerBusDeps
   let session: PeerBusClient | undefined;
   let notified = false;
 
+  /**
+   * The bound client only serves while its handshake has landed. The client keeps reconnecting on
+   * its own backoff, so deriving this from the connection restores the tools, the `consent` frame
+   * and the `reply` frame after a reconnect, and keeps them honestly `unsupported` while it is down.
+   */
+  const live = (): PeerBusClient | undefined => (session?.connected === true ? session : undefined);
+
   const nodeOf = (peerId: string): string => nodes[peerId] ?? peerId;
 
   const tools: ToolClient = {
     request: (frame, timeoutMs) => {
-      if (session === undefined) return Promise.reject(new PeerBusError("unsupported", OFFLINE));
-      return session.request(frame, timeoutMs);
+      const client = live();
+      if (client === undefined) return Promise.reject(new PeerBusError("unsupported", OFFLINE));
+      return client.request(frame, timeoutMs);
     },
     // `delivered` is fire and forget: the inbox tool has already shown the mail.
     send: (frame) => session?.send(frame),
@@ -102,10 +110,11 @@ export default function peerbus(pi: ExtensionAPI, overrides: Partial<PeerBusDeps
 
   /** Only the primary session may pull; the daemon answers anyone else with an error. */
   const pull = async (): Promise<void> => {
-    if (session === undefined) return;
+    const client = live();
+    if (client === undefined) return;
     let answer: DaemonFrame;
     try {
-      answer = await session.request({ t: "pull", limit: INBOX_LIMIT }, CONTROL_TIMEOUT_MS);
+      answer = await client.request({ t: "pull", limit: INBOX_LIMIT }, CONTROL_TIMEOUT_MS);
     } catch (error) {
       deps.log(`peerbus: drain failed: ${codeOf(error)}`);
       return;
@@ -124,19 +133,29 @@ export default function peerbus(pi: ExtensionAPI, overrides: Partial<PeerBusDeps
       question: frame.question,
     };
     const run = async (): Promise<void> => {
+      // A dialog nobody can honour is a false approval, so a session that is not connected refuses
+      // before showing one. The bound client queues the refusal and flushes it when it reconnects;
+      // until then the daemon answers the peer itself with `no_session` or `consent_timeout`.
+      const client = live();
+      if (client === undefined) {
+        session?.send({ t: "consent", id: frame.id, allow: false });
+        deps.log(`peerbus: ask ${frame.id} refused, the daemon is not connected`);
+        return;
+      }
       // Without a TUI nobody can approve: a remote peer must never spend tokens in such a session.
       const allowed = !request.consentRequired || (host.mode === "tui" && (await consentDialog(host, request)));
       // The daemon's grant is spent by this frame, so it goes out before the model turn starts.
-      if (request.consentRequired) session?.send({ t: "consent", id: frame.id, allow: allowed });
+      if (request.consentRequired) client.send({ t: "consent", id: frame.id, allow: allowed });
       if (!allowed) return;
       const result = await runAsk(host, { ...request, consentRequired: false }, deps.nowMs);
-      session?.send(
+      client.send(
         result.ok ? { t: "reply", id: frame.id, ok: true, text: result.text } : { t: "reply", id: frame.id, ok: false, code: result.code },
       );
     };
     run().catch((error: unknown) => {
       deps.log(`peerbus: ask failed: ${codeOf(error)}`);
       // A grant the daemon still holds must end refused, or the sender waits for its own timeout.
+      // The bound client queues the refusal and flushes it when it reconnects.
       session?.send({ t: "consent", id: frame.id, allow: false });
     });
   };
@@ -170,9 +189,10 @@ export default function peerbus(pi: ExtensionAPI, overrides: Partial<PeerBusDeps
     description: "Show the PeerBus daemon status",
     handler: async (_args, host) => {
       let text = "PeerBus is offline";
-      if (session !== undefined) {
+      const client = live();
+      if (client !== undefined) {
         try {
-          const answer = await session.request({ t: "status" }, CONTROL_TIMEOUT_MS);
+          const answer = await client.request({ t: "status" }, CONTROL_TIMEOUT_MS);
           text = answer.t === "status" ? JSON.stringify(answer) : `peerbus: daemon reported ${answer.t === "error" ? answer.code : "internal"}`;
         } catch (error) {
           text = `peerbus: ${codeOf(error)}`;
@@ -225,11 +245,11 @@ export default function peerbus(pi: ExtensionAPI, overrides: Partial<PeerBusDeps
       onMail: inject,
       onAsk: (frame) => ask(host, frame),
     });
-    // Assigned before the handshake: mail that arrives during it must find a session to acknowledge.
+    // Bound before the handshake and kept for the life of the session: `live()` follows the
+    // connection, so a client that reconnects on its own backoff serves the tools again.
     session = client;
     await client.connect();
     if (!client.connected) {
-      session = undefined;
       offline(host, line, "the daemon is not answering");
       return;
     }

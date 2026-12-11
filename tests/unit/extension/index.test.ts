@@ -433,6 +433,73 @@ describe("ask", () => {
   });
 });
 
+describe("reconnect", () => {
+  /** Fires the retry the client scheduled on the host's timer and lets the handshake settle. */
+  async function retry(fake: Setup): Promise<void> {
+    for (const timer of fake.host.timers.splice(0)) timer();
+    await settle();
+  }
+
+  test("a client that reconnects restores the tools and the consent path", async () => {
+    const fake = await setup({ answer: "42" });
+    fake.ipc.connectError = new PeerBusError("internal", "ipc connection closed");
+    await fake.fire("session_start");
+    expect(fake.host.statuses).toEqual([["peerbus", "offline"]]);
+    const offline = await fake.pi.tools.get("peerbus_say")!.execute("call-1", { to: "luxvtz", text: "hi" });
+    expect(offline.details).toEqual({ code: "unsupported" });
+    expect(fake.ipc.requested).toEqual([]);
+
+    fake.ipc.connectError = undefined;
+    await retry(fake);
+
+    const sent = await fake.pi.tools.get("peerbus_say")!.execute("call-2", { to: "luxvtz", text: "hi" });
+    expect(sent.isError).toBeUndefined();
+    expect(fake.ipc.requested.map(([frame]) => frame.t)).toEqual(["say"]);
+    // The consent frame of a reconnected session reaches the wire, so an approval is never lost.
+    fake.ipc.push(askIn());
+    await settle();
+    expect(fake.host.dialogs).toHaveLength(1);
+    expect(fake.ipc.sent).toEqual([
+      { t: "consent", id: "ask-1", allow: true },
+      { t: "reply", id: "ask-1", ok: true, text: "42" },
+    ]);
+  });
+
+  test("an ask that arrives while disconnected is refused without a dialog", async () => {
+    const fake = await setup({ answer: "42" });
+    await fake.fire("session_start");
+    // The connection dies; the request that notices it drops the client and schedules a retry.
+    fake.ipc.requestError = new PeerBusError("internal", "ipc connection closed");
+    const dropped = await fake.pi.tools.get("peerbus_status")!.execute("call-1", {});
+    expect(dropped.details).toEqual({ code: "internal" });
+
+    fake.ipc.push(askIn());
+    await settle();
+    expect(fake.host.dialogs).toEqual([]);
+    expect(fake.host.ephemeral).toEqual([]);
+    expect(fake.logs).toContain("peerbus: ask ask-1 refused, the daemon is not connected");
+    // The refusal leaves with the reconnected session; the grant ends denied, never approved.
+    await retry(fake);
+    expect(fake.ipc.sent).toEqual([{ t: "consent", id: "ask-1", allow: false }]);
+  });
+
+  test("an approval sent on a dead session never reaches the wire and the dialog is not shown", async () => {
+    const fake = await setup({ answer: "42" });
+    fake.ipc.connectError = new PeerBusError("internal", "ipc connection closed");
+    await fake.fire("session_start");
+
+    fake.ipc.push(askIn());
+    await settle();
+    expect(fake.host.dialogs).toEqual([]);
+    expect(fake.host.ephemeral).toEqual([]);
+
+    fake.ipc.connectError = undefined;
+    await retry(fake);
+    expect(fake.ipc.sent).toEqual([{ t: "consent", id: "ask-1", allow: false }]);
+    expect(fake.host.dialogs).toEqual([]);
+  });
+});
+
 describe("offline", () => {
   test("no config: status, one notification and tools that report unsupported", async () => {
     const fake = await setup({}, { readConfig: async () => undefined });
