@@ -14,6 +14,28 @@ Three design rules govern everything below.
    whose sender or recipient is the requesting peer. There is no "download by hash"
    primitive and no blob listing.
 
+## Activation
+
+PeerBus is off until an operator turns it on. The extension is not in the base
+`omp.extensions` array; it is listed only under `omp.features.mail.extensions` with
+`default: false`, so a linked or installed package registers no tool, no renderer, no
+session hook and spawns no daemon.
+
+```
+omp plugin link .                            # install/link: nothing loads
+omp plugin features peerbus                  # lists `mail` as disabled
+omp plugin features peerbus --enable mail    # turn PeerBus on (new session needed)
+omp plugin features peerbus --disable mail   # turn it off again
+omp plugin disable peerbus                   # the only switch that also removes the skill
+```
+
+`omp plugin link .` resets the feature state to unset, which is off. The shipped skill
+(`skills/peerbus/SKILL.md`) is discovered from the package's `skills/` directory,
+independently of features, so it stays listed while the tools are gone; its description and
+first section say the tools exist only while `mail` is enabled and name the enable command.
+The daemon is unaffected by any of this: `bun run peerbus -- status`, `serve`, `send` and
+the rest keep working while the plugin feature is off.
+
 ## Verbs
 
 | Verb | Kind | Behaviour |
@@ -531,8 +553,12 @@ export class PeerBusError extends Error { readonly code: PeerBusCode; readonly d
 7. Benchmarks (ubuntu CI): verify+parse ≥ 5 000 frames/s at 1 KiB; p95 loopback `say`
    delivery < 250 ms; blob ≥ 20 MiB/s; RSS growth over a 256 MiB transfer < 64 MiB; idle
    daemon RSS < 60 MiB; extension `session_start` < 5 ms.
-8. `omp plugin link .` makes `peerbus` visible in `omp plugin list`; `/peerbus` prints a
-   status; the daemon log shows a `daemon.script` that resolves to an existing file.
+8. `omp plugin link .` makes `peerbus` visible in `omp plugin list` and loads nothing:
+   `omp render-system` shows no `peerbus_*` tool. `omp plugin features peerbus --enable mail`
+   adds all four tools to the next session, `--disable mail` removes them again, and
+   `omp plugin disable peerbus` removes the skill as well; with the feature on, `/peerbus`
+   prints a status and the daemon log shows a `daemon.script` that resolves to an existing
+   file.
 9. Manual tailnet checklist: `tailscale up`; a non-empty `tailscale ip -4`; `pair` on A
    and `pair-add <code>` on B; `send <B> "ping"` on A returns `{"outcome":"delivered"}`
    and the message appears in B's transcript; `peerbus_ask` from A returns an answer after

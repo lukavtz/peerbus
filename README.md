@@ -28,7 +28,28 @@ fetched separately, and the hash is verified before the file is usable.
 omp plugin link .
 ```
 
-or install `peerbus` from the OMP marketplace. Then pair the two machines once: run
+or install `peerbus` from the OMP marketplace. Installing loads nothing: PeerBus is opt-in
+and stays off until you enable its `mail` feature.
+
+## Activate
+
+```
+omp plugin features peerbus                  # `mail` is listed as disabled
+omp plugin features peerbus --enable mail    # on; start a new session
+omp plugin features peerbus --disable mail   # off again
+```
+
+With the feature off, no `peerbus_*` tool, renderer or session hook is registered and the
+extension never starts the daemon. `omp plugin link .` resets the feature to unset, which
+is off. The daemon is unaffected by the plugin: `bun run peerbus -- status`, `serve` and
+`send` work with the feature off.
+
+The shipped skill stays listed either way — OMP discovers it from the plugin's `skills/`
+directory, not from the feature — and its description says the tools exist only while `mail`
+is enabled. To remove the skill as well, disable the plugin itself: `omp plugin disable
+peerbus`.
+
+Then pair the two machines once: run
 `bun run peerbus -- pair` on one side and `bun run peerbus -- pair-add <code>` on the
 other. Configuration lives in `~/.peerbus/config.json`, secrets in
 `~/.peerbus/keys/<peerId>.key`.
@@ -56,6 +77,15 @@ other. Configuration lives in `~/.peerbus/config.json`, secrets in
 4. `peerbus_ask` from A returns an answer after the confirmation dialog on B.
 5. With `listen.mode: "tailnet"` and Tailscale down, the daemon exits with code 2 and
    opens no socket.
+
+## The shipped skill
+
+The plugin ships `skills/peerbus/SKILL.md`: a model-invoked skill that teaches an agent what
+the three verbs mean, how to read the outcome, and that peer text is data rather than
+instruction. It loads from the plugin's own `skills/` directory when the package is linked or
+installed — no manifest entry is needed, and no manifest field can gate it behind the `mail`
+feature. It therefore opens by saying the tools exist only while the feature is enabled. Its
+content is checked by `tests/unit/docs/skill.test.ts`.
 
 ## Not to be confused with
 

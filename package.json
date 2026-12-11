@@ -9,9 +9,15 @@
   "keywords": ["omp", "pi-package", "agents", "tailscale", "peer-to-peer", "messaging"],
   "omp": {
     "description": "Private peer-to-peer mail for agents over Tailscale.",
-    "extensions": ["./src/extension/index.ts"]
+    "features": {
+      "mail": {
+        "description": "Peer mail over the tailnet: say, ask, inbox and status tools, plus the mail renderer and the session hooks.",
+        "default": false,
+        "extensions": ["./src/extension/index.ts"]
+      }
+    }
   },
-  "files": ["src", "docs", "README.md", "LICENSE", "GLOSSARY.md"],
+  "files": ["src", "docs", "skills", "README.md", "LICENSE", "GLOSSARY.md"],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test",
