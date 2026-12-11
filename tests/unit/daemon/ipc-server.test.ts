@@ -309,20 +309,26 @@ describe("IpcServer", () => {
     expect(h.sent[0]?.env.blob).toEqual({ sha256: "c".repeat(64), size: 3, name: "/tmp/a.txt" });
     expect(peer.frames[1]).toEqual({ t: "reply", id: "r1", ok: true, outcome: "delivered" });
 
+    // No agent names nobody: the envelope is an inbox one, never a wake for a guessed recipient.
+    peer.write({ t: "say", id: "r2", to: "rea", text: "unaddressed" });
+    await peer.waitFor(3);
+    expect(h.sent[1]?.env).toEqual({ id: expect.any(String), kind: "inbox", from: "luxvtz", to: "rea", hop: 0, text: "unaddressed" });
+    expect(peer.frames[2]).toEqual({ t: "reply", id: "r2", ok: true, outcome: "delivered" });
+
     h.outcome = "rejected";
     peer.write({ t: "say", to: "rea", text: "again" });
-    await peer.waitFor(3);
-    expect(peer.frames[2]).toMatchObject({ t: "reply", ok: false, outcome: "rejected" });
+    await peer.waitFor(4);
+    expect(peer.frames[3]).toMatchObject({ t: "reply", ok: false, outcome: "rejected" });
 
     h.sendError = new PeerBusError("spool_full", "spool full");
     peer.write({ t: "say", to: "rea", text: "boom" });
-    await peer.waitFor(4);
-    expect(peer.frames[3]).toMatchObject({ t: "reply", ok: false, code: "spool_full" });
+    await peer.waitFor(5);
+    expect(peer.frames[4]).toMatchObject({ t: "reply", ok: false, code: "spool_full" });
 
     h.sendError = new Error("plain");
     peer.write({ t: "say", to: "rea", text: "boom" });
-    await peer.waitFor(5);
-    expect(peer.frames[4]).toMatchObject({ t: "reply", ok: false, code: "internal" });
+    await peer.waitFor(6);
+    expect(peer.frames[5]).toMatchObject({ t: "reply", ok: false, code: "internal" });
     expect(h.logs).toContain("ipc request failed: internal");
   });
 

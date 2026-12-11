@@ -385,7 +385,8 @@ export class IpcServer {
   }
 
   async #say(client: Client, id: string, to: string, agent: string | undefined, text: string, file: string | undefined): Promise<void> {
-    const envelope: Envelope = { id: randomUUID(), kind: "say", from: this.#deps.self, to, hop: 0, text };
+    // An absent `agent` names nobody: the envelope is an inbox, never a wake for a guessed recipient.
+    const envelope: Envelope = { id: randomUUID(), kind: agent === undefined ? "inbox" : "say", from: this.#deps.self, to, hop: 0, text };
     if (agent !== undefined) envelope.agent = agent;
     try {
       if (file !== undefined) envelope.blob = await this.#deps.stageFile(file);

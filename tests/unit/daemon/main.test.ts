@@ -804,8 +804,15 @@ describe("startDaemon and the IPC commands", () => {
 
     lines.length = 0;
     expect(await run(["send", "rea", "ping", "--agent", "main"], d)).toBe(0);
-    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "delivered" });
+    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "delivered", kind: "say" });
     expect(sent[0]).toMatchObject({ kind: "say", from: "luxvtz", to: "rea", agent: "main", text: "ping" });
+
+    // Without `--agent` the documented step works and the envelope is an inbox: delivered, no wake.
+    lines.length = 0;
+    expect(await run(["send", "rea", "ping"], d)).toBe(0);
+    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "delivered", kind: "inbox" });
+    expect(sent[1]).toEqual({ id: expect.any(String), kind: "inbox", from: "luxvtz", to: "rea", hop: 0, text: "ping" });
+    expect(sent[1]?.agent).toBeUndefined();
 
     lines.length = 0;
     expect(await run(["ask", "rea", "why?", "--max-tokens", "64"], d)).toBe(0);
@@ -816,7 +823,7 @@ describe("startDaemon and the IPC commands", () => {
     await writeFile(attachment, "attached");
     lines.length = 0;
     expect(await run(["send", "rea", "see this", "--file", attachment], d)).toBe(0);
-    expect(sent[1]?.blob).toMatchObject({ name: "note.txt", size: 8 });
+    expect(sent[2]?.blob).toMatchObject({ name: "note.txt", size: 8 });
 
     lines.length = 0;
     expect(await run(["inbox", "--limit", "3"], d)).toBe(0);
@@ -846,7 +853,7 @@ describe("startDaemon and the IPC commands", () => {
     });
     lines.length = 0;
     expect(await run(["send", "ghost", "hi"], d)).toBe(1);
-    expect(JSON.parse(lines[0]!)).toEqual({ ok: false, text: undefined, code: "unknown_peer" });
+    expect(JSON.parse(lines[0]!)).toEqual({ ok: false, text: undefined, code: "unknown_peer", kind: "inbox" });
   });
 
   test("a rejected send and a denied ask exit 1", async () => {
@@ -860,7 +867,7 @@ describe("startDaemon and the IPC commands", () => {
     });
     lines.length = 0;
     expect(await run(["send", "rea", "ping"], d)).toBe(1);
-    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "rejected" });
+    expect(JSON.parse(lines[0]!)).toEqual({ outcome: "rejected", kind: "inbox" });
     lines.length = 0;
     expect(await run(["ask", "rea", "why?"], d)).toBe(1);
     expect(JSON.parse(lines[0]!)).toEqual({ ok: false, text: undefined, code: "consent_denied" });

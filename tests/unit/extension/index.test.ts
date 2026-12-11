@@ -4,9 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { Config } from "../../../src/daemon/config.ts";
+import { ConsentGate, type ConsentResult } from "../../../src/daemon/consent.ts";
 import type { Paths } from "../../../src/daemon/main.ts";
+import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError } from "../../../src/protocol/errors.ts";
-import type { MailItem } from "../../../src/shared/ipc.ts";
+import { ASK_MAX_CONTEXT_BYTES } from "../../../src/protocol/limits.ts";
+import type { ClientFrame, MailItem } from "../../../src/shared/ipc.ts";
 import peerbus, { type PeerBusDeps } from "../../../src/extension/index.ts";
 import { askIn, FakeIpc, fakeCtx, fakePi, mailItem, STATUS, type FakeCtx, type FakeCtxOptions, type FakePi } from "./fake.ts";
 
@@ -76,7 +79,7 @@ async function setup(options: FakeCtxOptions = {}, overrides: Partial<PeerBusDep
 
 /** Lets every already-resolved promise chain of an `ask` settle. */
 async function settle(): Promise<void> {
-  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  for (let i = 0; i < 24; i += 1) await Promise.resolve();
 }
 
 describe("registration", () => {
@@ -146,7 +149,7 @@ describe("session_start", () => {
     const fake = await setup();
     await fake.fire("session_start");
     const result = await fake.pi.tools.get("peerbus_say")!.execute("call-1", { to: "luxvtz", text: "hi" });
-    expect(result).toEqual({ content: [{ type: "text", text: "delivered" }], details: { outcome: "delivered", to: "luxvtz" } });
+    expect(result).toEqual({ content: [{ type: "text", text: "delivered" }], details: { outcome: "delivered", kind: "inbox", to: "luxvtz" } });
     expect(fake.ipc.requested.map(([frame]) => frame.t)).toEqual(["pull", "say"]);
   });
 
@@ -289,32 +292,144 @@ describe("session_shutdown", () => {
 });
 
 describe("ask", () => {
-  test("runs the side turn and answers the daemon", async () => {
+  /** Distinctive enough that any leak into the dialog is unambiguous. */
+  const QUESTION = "QUOKKA-7411: what is the airspeed of an unladen swallow";
+
+  test("the consent frame goes out before the side turn, and the reply after it", async () => {
     const fake = await setup({ answer: "42" });
+    await fake.fire("session_start");
+    fake.ipc.push(askIn({ question: QUESTION }));
+    await settle();
+    expect(fake.ipc.sent).toEqual([
+      { t: "consent", id: "ask-1", allow: true },
+      { t: "reply", id: "ask-1", ok: true, text: "42" },
+    ]);
+    expect(fake.host.ephemeral).toHaveLength(1);
+    // The dialog names the peer, the node and the limit, and carries nothing of the question.
+    const dialog = fake.host.dialogs[0]!;
+    expect(dialog).toContain("luxvtz");
+    expect(dialog).toContain("luxvtz.tail1234.ts.net");
+    expect(dialog).toContain("512");
+    expect(dialog).not.toContain(QUESTION);
+    for (const word of ["QUOKKA-7411", "airspeed", "unladen", "swallow"]) expect(dialog).not.toContain(word);
+  });
+
+  test("a refused consent spends no token and ends the grant", async () => {
+    const fake = await setup({ confirm: false });
+    await fake.fire("session_start");
+    fake.ipc.push(askIn({ question: QUESTION }));
+    await settle();
+    expect(fake.ipc.sent).toEqual([{ t: "consent", id: "ask-1", allow: false }]);
+    expect(fake.host.ephemeral).toEqual([]);
+  });
+
+  test("a confirm ask in a session with no UI is refused without asking anyone", async () => {
+    const fake = await setup({ mode: "rpc" });
     await fake.fire("session_start");
     fake.ipc.push(askIn());
     await settle();
-    expect(fake.host.dialogs).toHaveLength(1);
-    expect(fake.host.dialogs[0]).not.toContain("why?");
-    expect(fake.host.ephemeral).toHaveLength(1);
+    expect(fake.host.dialogs).toEqual([]);
+    expect(fake.host.ephemeral).toEqual([]);
+    expect(fake.ipc.sent).toEqual([{ t: "consent", id: "ask-1", allow: false }]);
+  });
+
+  test("an allow-policy ask shows no dialog and sends no consent frame", async () => {
+    const fake = await setup({ answer: "42" });
+    await fake.fire("session_start");
+    fake.ipc.push(askIn({ consentRequired: false }));
+    await settle();
+    expect(fake.host.dialogs).toEqual([]);
     expect(fake.ipc.sent).toEqual([{ t: "reply", id: "ask-1", ok: true, text: "42" }]);
   });
 
-  test("a refused consent is answered with consent_denied", async () => {
-    const fake = await setup({ confirm: false });
-    await fake.fire("session_start");
-    fake.ipc.push(askIn());
-    await settle();
-    expect(fake.ipc.sent).toEqual([{ t: "reply", id: "ask-1", ok: false, code: "consent_denied" }]);
-  });
-
-  test("a failing dialog is answered with internal and logged", async () => {
+  test("a failing dialog leaves the grant refused and is logged", async () => {
     const fake = await setup({ confirm: new PeerBusError("internal", "no ui") });
     await fake.fire("session_start");
     fake.ipc.push(askIn());
     await settle();
     expect(fake.logs).toEqual(["peerbus: ask failed: internal"]);
-    expect(fake.ipc.sent).toEqual([{ t: "reply", id: "ask-1", ok: false, code: "internal" }]);
+    expect(fake.ipc.sent).toEqual([{ t: "consent", id: "ask-1", allow: false }]);
+  });
+
+  describe("through a real ConsentGate", () => {
+    /**
+     * The real gate, policy `confirm`, driven exactly as the daemon drives it: `request` pushes
+     * `ask.in` into the extension, and every frame the extension writes goes back into the gate.
+     */
+    class GateIpc extends FakeIpc {
+      readonly gate: ConsentGate;
+
+      constructor() {
+        super();
+        this.gate = new ConsentGate({
+          policy: () => "confirm",
+          deliver: (frame) => {
+            // The daemon writes to the socket; the extension sees it on a later tick.
+            queueMicrotask(() => this.push(frame));
+            return true;
+          },
+          node: () => "luxvtz.example",
+          nowMs: () => Date.now(),
+          log: () => {},
+          consentTimeoutMs: 1_000,
+        });
+      }
+
+      override send(frame: ClientFrame): void {
+        super.send(frame);
+        if (frame.t === "consent") this.gate.answer(frame.id, frame.allow);
+        else if (frame.t === "reply") {
+          const result: ConsentResult =
+            frame.ok && frame.text !== undefined ? { ok: true, text: frame.text } : { ok: false, code: frame.code ?? "internal" };
+          this.gate.settle(frame.id, result);
+        }
+      }
+    }
+
+    function askEnvelope(id: string): Envelope {
+      return {
+        id,
+        kind: "ask",
+        from: "luxvtz",
+        to: "rea",
+        hop: 0,
+        text: QUESTION,
+        ask: { maxTokens: 512, maxContextBytes: ASK_MAX_CONTEXT_BYTES, timeoutMs: 5_000 },
+      };
+    }
+
+    test("a granted confirm ask settles the gate with the side turn's text", async () => {
+      const ipc = new GateIpc();
+      const fake = await setup({ answer: "42" }, { createIpc: () => ipc });
+      await fake.fire("session_start");
+      await expect(ipc.gate.request(askEnvelope("ask-1"))).resolves.toEqual({ ok: true, text: "42" });
+      expect(fake.host.ephemeral).toHaveLength(1);
+      expect(ipc.sent).toEqual([
+        { t: "consent", id: "ask-1", allow: true },
+        { t: "reply", id: "ask-1", ok: true, text: "42" },
+      ]);
+      expect(ipc.gate.pending).toBe(0);
+    });
+
+    test("a refused confirm ask denies the peer and never reaches the model", async () => {
+      const ipc = new GateIpc();
+      const fake = await setup({ confirm: false }, { createIpc: () => ipc });
+      await fake.fire("session_start");
+      await expect(ipc.gate.request(askEnvelope("ask-2"))).resolves.toEqual({ ok: false, code: "consent_denied" });
+      expect(fake.host.ephemeral).toEqual([]);
+      expect(ipc.sent).toEqual([{ t: "consent", id: "ask-2", allow: false }]);
+      expect(ipc.gate.pending).toBe(0);
+    });
+
+    test("a confirm ask in a session with no UI is denied by the gate", async () => {
+      const ipc = new GateIpc();
+      const fake = await setup({ mode: "rpc" }, { createIpc: () => ipc });
+      await fake.fire("session_start");
+      await expect(ipc.gate.request(askEnvelope("ask-3"))).resolves.toEqual({ ok: false, code: "consent_denied" });
+      expect(fake.host.dialogs).toEqual([]);
+      expect(fake.host.ephemeral).toEqual([]);
+      expect(ipc.gate.pending).toBe(0);
+    });
   });
 });
 

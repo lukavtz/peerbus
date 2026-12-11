@@ -80,7 +80,8 @@ describe("peerbus_say", () => {
   test.each(["delivered", "duplicate", "pending"] as const)("reports %s verbatim", async (outcome) => {
     const fake = harness({ say: REPLY({ outcome }) });
     const result = await fake.tools.get("peerbus_say")!.execute("call-1", { to: "luxvtz", text: "hi" });
-    expect(result).toEqual({ content: [{ type: "text", text: outcome }], details: { outcome, to: "luxvtz" } });
+    // No agent: the envelope is an inbox one, so the result says so.
+    expect(result).toEqual({ content: [{ type: "text", text: outcome }], details: { outcome, kind: "inbox", to: "luxvtz" } });
     expect(result.isError).toBeUndefined();
     expect(fake.requested).toEqual([[{ t: "say", to: "luxvtz", text: "hi" }, SAY_TOOL_WAIT_MS]]);
   });
@@ -89,13 +90,15 @@ describe("peerbus_say", () => {
     const fake = harness({ say: REPLY({ outcome: "pending" }) });
     const result = await fake.tools.get("peerbus_say")!.execute("call-1", { to: "luxvtz", text: "hi" });
     expect(result.content[0].text).toBe("pending");
-    expect(result.details).toEqual({ outcome: "pending", to: "luxvtz" });
+    expect(result.details).toEqual({ outcome: "pending", kind: "inbox", to: "luxvtz" });
   });
 
   test("forwards the agent and the file", async () => {
     const fake = harness({ say: REPLY({ outcome: "delivered" }) });
-    await fake.tools.get("peerbus_say")!.execute("call-1", { to: "luxvtz", text: "hi", agent: "main", file: "/tmp/a.txt" });
+    const result = await fake.tools.get("peerbus_say")!.execute("call-1", { to: "luxvtz", text: "hi", agent: "main", file: "/tmp/a.txt" });
     expect(fake.requested[0]![0]).toEqual({ t: "say", to: "luxvtz", text: "hi", agent: "main", file: "/tmp/a.txt" });
+    // An addressed envelope is a `say`, and the result says it woke an agent.
+    expect(result.details).toEqual({ outcome: "delivered", kind: "say", to: "luxvtz" });
   });
 
   test("a rejected outcome is an error carrying the code", async () => {
