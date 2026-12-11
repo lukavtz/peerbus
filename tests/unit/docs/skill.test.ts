@@ -1,28 +1,33 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "../../..");
 const skillPath = join(root, "skills/peerbus/SKILL.md");
-const raw = readFileSync(skillPath, "utf8");
-const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(raw);
-const frontmatter = match?.[1] ?? "";
-const body = match?.[2] ?? "";
 
-function field(name: string): string {
+/** git checks the file out with CRLF on Windows, so the parser may not assume LF. */
+function parseSkill(text: string): { frontmatter: string; body: string } {
+  const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text.replace(/\r\n?/g, "\n"));
+  return { frontmatter: match?.[1] ?? "", body: match?.[2] ?? "" };
+}
+
+function field(frontmatter: string, name: string): string {
   const line = frontmatter.split("\n").find((entry) => entry.startsWith(`${name}: `));
   return line === undefined ? "" : line.slice(name.length + 2);
 }
 
+const { frontmatter, body } = parseSkill(readFileSync(skillPath, "utf8"));
+
 describe("skills/peerbus/SKILL.md", () => {
   test("frontmatter name matches the directory and the kebab-case pattern", () => {
-    expect(field("name")).toBe("peerbus");
-    expect(field("name")).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    expect(field(frontmatter, "name")).toBe("peerbus");
+    expect(field(frontmatter, "name")).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
   });
 
   test("the description is present, bounded, and names the say and ask triggers", () => {
-    const description = field("description");
+    const description = field(frontmatter, "description");
     expect(description.length).toBeGreaterThan(0);
     expect(description.length).toBeLessThan(1024);
     expect(description).toContain("peerbus_say");
@@ -55,5 +60,19 @@ describe("skills/peerbus/SKILL.md", () => {
   test("package.json ships the skill directory", () => {
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { files?: string[] };
     expect(pkg.files).toContain("skills");
+  });
+
+  test("a CRLF checkout of the skill still parses", () => {
+    // windows-latest runs with core.autocrlf=true, so git writes CRLF at checkout.
+    const dir = mkdtempSync(join(tmpdir(), "peerbus-skill-"));
+    try {
+      const crlf = join(dir, "SKILL.md");
+      writeFileSync(crlf, readFileSync(skillPath, "utf8").replace(/\n/g, "\r\n"));
+      const parsed = parseSkill(readFileSync(crlf, "utf8"));
+      expect(field(parsed.frontmatter, "name")).toBe("peerbus");
+      expect(parsed.body).toContain("[peerbus mail]");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
