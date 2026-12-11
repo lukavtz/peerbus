@@ -11,6 +11,7 @@ interface Registered {
   label: string;
   description: string;
   approval?: string;
+  renderResult?: (result: ToolResult) => { render(width: number): string[] };
   execute(toolCallId: string, params: Record<string, unknown>): Promise<ToolResult>;
 }
 
@@ -244,6 +245,40 @@ describe("peerbus_inbox", () => {
     const fake = harness({ inbox: REPLY({}) });
     const result = await fake.tools.get("peerbus_inbox")!.execute("call-1", {});
     expect(result.details).toEqual({ code: "internal" });
+  });
+});
+
+describe("display sanitization", () => {
+  // ESC and a bidi override: both survive OMP's `ansi` card node, which keeps SGR sequences.
+  const HOSTILE = "before\u001b[31mred\u202Eafter";
+
+  test("an ask answer reaches the card sanitized and the model intact", async () => {
+    const fake = harness({ ask: REPLY({ text: HOSTILE }) });
+    const result = await fake.tools.get("peerbus_ask")!.execute("call-1", { to: "luxvtz", question: "q" });
+    expect(result.content[0].text).toContain(HOSTILE);
+    const rows = fake.tools.get("peerbus_ask")!.renderResult!(result).render(80);
+    const drawn = rows.join("\n");
+    // The ESC byte becomes a space, so `[31m` survives only as inert text with no escape to drive it.
+    expect(drawn).not.toContain("\u001b");
+    expect(drawn).not.toContain("\u202E");
+    expect(drawn).toContain("before [31mred after");
+  });
+
+  test("an inbox body reaches the card sanitized and the model intact", async () => {
+    const items = [{ envelope: { id: "a", kind: "inbox" as const, from: "luxvtz", to: "rea", hop: 0, text: HOSTILE } }];
+    const fake = harness({ inbox: { t: "inbox.items", id: "x", items, scanned: 1, truncated: false } });
+    const result = await fake.tools.get("peerbus_inbox")!.execute("call-1", {});
+    expect(result.content[0].text).toContain(HOSTILE);
+    const rows = fake.tools.get("peerbus_inbox")!.renderResult!(result).render(80);
+    expect(rows.join("\n")).not.toContain("\u001b");
+    expect(rows.join("\n")).not.toContain("\u202E");
+  });
+
+  test("the card cuts a row to the width it is given", async () => {
+    const fake = harness({ ask: REPLY({ text: "x".repeat(200) }) });
+    const result = await fake.tools.get("peerbus_ask")!.execute("call-1", { to: "luxvtz", question: "q" });
+    const rows = fake.tools.get("peerbus_ask")!.renderResult!(result).render(40);
+    for (const row of rows) expect(row.length).toBeLessThanOrEqual(40);
   });
 });
 

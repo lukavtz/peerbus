@@ -265,6 +265,14 @@ solvable one.
   operator sees cannot be reordered or overwritten by the peer's bytes. The text sent to the
   model is deliberately left intact — sanitizing it would hide the payload from the model
   while leaving it in context.
+- **Tool-result sanitization.** The same sanitizer covers the two tool results that can carry
+  peer text: `peerbus_ask` and `peerbus_inbox` register a `renderResult` in
+  `src/extension/tools.ts` that draws their `content` through `sanitizeForTerminal`, while
+  `content` itself stays intact for the model. The host is not the backstop here: OMP's
+  generic tool card draws result text through its `ansi` node, which keeps SGR sequences and
+  screens only the rest, so an unfiltered `ask` answer would put a peer's escape sequences
+  and bidi controls on the operator's terminal. `peerbus_say` and `peerbus_status` carry no
+  peer text in their `content`, so they draw the host's card unchanged.
 - **Wake budget.** `WakeBudget.admit` in `src/extension/wake.ts` allows
   `WAKE_BUDGET_PER_HOUR` (20) real wake-ups per peer in a rolling hour. Past the budget a
   `say` degrades from `deliverAs: "aside"` to `"nextTurn"` without `triggerTurn`: the mail
