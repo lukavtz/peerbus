@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { createServer, type Server, type Socket } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -20,7 +20,9 @@ import { BlobStore } from "../../../src/daemon/blobs.ts";
 import { Dedup } from "../../../src/daemon/dedup.ts";
 import { Spool } from "../../../src/daemon/spool.ts";
 import type { createOutbound as realCreateOutbound } from "../../../src/daemon/outbound.ts";
-import type { startServer as realStartServer } from "../../../src/daemon/server.ts";
+import { startServer as realStartServer } from "../../../src/daemon/server.ts";
+import { deriveKey, parseSecret } from "../../../src/daemon/auth.ts";
+import { decodeFrame, encodeFrame, FrameReader } from "../../../src/protocol/frame.ts";
 import { IpcClient } from "../../../src/shared/ipc-client.ts";
 import type { TransportHooks } from "../../../src/daemon/main.ts";
 import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
@@ -67,6 +69,30 @@ async function fakeIpc(root: string, answer: (frame: IpcFrame) => DaemonFrame): 
   await new Promise<void>((resolve) => server.listen(path, () => resolve()));
   await writeFile(join(root, "run", "daemon.json"), JSON.stringify({ pid: 1, ipcPath: path, ipcToken: token, listen: "x", startedAt: 0 }));
   return { path, token, received };
+}
+
+/** One request on a raw socket: the frame goes out, the first frame back is the answer. */
+function exchange(port: number, key: Buffer, env: Envelope): Promise<Envelope> {
+  const socket = createConnection({ port, host: "127.0.0.2" });
+  const reader = new FrameReader();
+  return new Promise<Envelope>((resolve, reject) => {
+    const deadline = setTimeout(() => {
+      socket.destroy();
+      reject(new Error("no answer from the daemon"));
+    }, UNTIL_TIMEOUT_MS);
+    socket.on("error", (err) => {
+      clearTimeout(deadline);
+      reject(err);
+    });
+    socket.on("data", (chunk: Buffer) => {
+      for (const line of reader.feed(chunk)) {
+        clearTimeout(deadline);
+        socket.destroy();
+        resolve(decodeFrame(line, key));
+      }
+    });
+    socket.on("connect", () => socket.write(encodeFrame(env, key)));
+  });
 }
 
 /** Yields to the event loop until the daemon has finished an asynchronous shutdown. */
@@ -290,6 +316,190 @@ describe("run", () => {
     const self: string[] = [];
     expect(await run(["pair-add", `peerbus1:luxvtz:host:1:${secret}`], deps(root, self))).toBe(1);
     expect(JSON.parse(self[0]!)).toMatchObject({ error: { code: "bad_frame" } });
+  });
+
+  /** A tailnet status whose self address is the node's own IPv4 and whose peer map is `peers`. */
+  function tailnetStatus(peers: Record<string, unknown>): string {
+    return JSON.stringify({
+      BackendState: "Running",
+      Self: { DNSName: "luxvtz.tailffe1ba.ts.net.", TailscaleIPs: ["100.108.53.10"] },
+      Peer: peers,
+    });
+  }
+
+  test("pair-add in tailnet mode stores the node name from the status map, not the IP", async () => {
+    const root = await tempRoot();
+    const tailnet = { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } };
+    await writeFile(join(root, "config.json"), JSON.stringify(tailnet));
+    const calls: string[] = [];
+    const secret = "A".repeat(42) + "-";
+    const lines: string[] = [];
+    const code = await run(
+      ["pair-add", `peerbus1:desktop-96pljhh:100.108.53.30:9737:${secret}`],
+      deps(root, lines, {
+        exec: async (args) => {
+          calls.push(args.join(" "));
+          if (args[0] === "status") {
+            return {
+              code: 0,
+              stdout: tailnetStatus({
+                "nodekey:aaa": {
+                  HostName: "desktop-96pljhh",
+                  DNSName: "desktop-96pljhh.tailffe1ba.ts.net.",
+                  TailscaleIPs: ["100.108.53.30", "fd7a::2"],
+                  Online: true,
+                },
+              }),
+              stderr: "",
+            };
+          }
+          throw new Error(`unexpected ${args.join(" ")}`);
+        },
+      }),
+    );
+    expect(code).toBe(0);
+    const saved = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, { host: string; port: number; node: string; ask: string }> };
+    expect(saved.peers["desktop-96pljhh"]).toEqual({
+      host: "100.108.53.30",
+      port: 9737,
+      node: "desktop-96pljhh.tailffe1ba.ts.net",
+      ask: "confirm",
+    });
+    // The status map answered, so whois was never asked.
+    expect(calls.filter((call) => call.startsWith("whois"))).toEqual([]);
+    expect(calls.filter((call) => call.startsWith("status"))).toHaveLength(2);
+  });
+
+  test("pair-add falls back to whois, then to the host, without throwing", async () => {
+    const root = await tempRoot();
+    const tailnet = { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } };
+    await writeFile(join(root, "config.json"), JSON.stringify(tailnet));
+    const secret = "A".repeat(42) + "-";
+
+    // The status map has no entry for that IP: whois answers.
+    const whoisCalls: string[] = [];
+    const first = await run(
+      ["pair-add", `peerbus1:peer-a:100.108.53.31:9737:${secret}`],
+      deps(root, [], {
+        exec: async (args) => {
+          whoisCalls.push(args.join(" "));
+          if (args[0] === "status") return { code: 0, stdout: tailnetStatus({}), stderr: "" };
+          return { code: 0, stdout: JSON.stringify({ Node: { StableID: "n1", Name: "peer-a.tailffe1ba.ts.net." } }), stderr: "" };
+        },
+      }),
+    );
+    expect(first).toBe(0);
+    expect(whoisCalls).toContain("whois --json 100.108.53.31");
+    const saved = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, { node: string }> };
+    expect(saved.peers["peer-a"]?.node).toBe("peer-a.tailffe1ba.ts.net");
+
+    // Whois fails for that address: the host is stored, the daemon keeps going, and the reason is logged.
+    const logs: string[] = [];
+    const second = await run(
+      ["pair-add", `peerbus1:peer-b:100.108.53.32:9737:${secret}`],
+      deps(root, [], {
+        log: (level, message) => logs.push(`${level}: ${message}`),
+        exec: async (args) => {
+          if (args[0] === "status") return { code: 0, stdout: tailnetStatus({}), stderr: "" };
+          return { code: 1, stdout: "", stderr: "no such node" };
+        },
+      }),
+    );
+    expect(second).toBe(0);
+    const after = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, { node: string }> };
+    expect(after.peers["peer-b"]?.node).toBe("100.108.53.32");
+    expect(logs).toContain("warn: pair-add: no tailnet node name for 100.108.53.32; storing the host");
+
+    // The status call itself fails once: whois answers instead of the command giving up.
+    let statusCalls = 0;
+    const third = await run(
+      ["pair-add", `peerbus1:peer-c:100.108.53.33:9737:${secret}`],
+      deps(root, [], {
+        exec: async (args) => {
+          if (args[0] === "status") {
+            statusCalls += 1;
+            if (statusCalls === 1) return { code: 1, stdout: "", stderr: "not logged in" };
+            return { code: 0, stdout: tailnetStatus({}), stderr: "" };
+          }
+          return { code: 0, stdout: JSON.stringify({ Node: { StableID: "n3", Name: "peer-c.tailffe1ba.ts.net." } }), stderr: "" };
+        },
+      }),
+    );
+    expect(third).toBe(0);
+    const thirdConfig = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, { node: string }> };
+    expect(thirdConfig.peers["peer-c"]?.node).toBe("peer-c.tailffe1ba.ts.net");
+  });
+
+  test("pair-add in loopback mode keeps the node equal to the host", async () => {
+    const root = await tempRoot();
+    await writeFile(join(root, "config.json"), JSON.stringify(CONFIG));
+    const calls: string[] = [];
+    const secret = "A".repeat(42) + "-";
+    expect(
+      await run(
+        ["pair-add", `peerbus1:rea:127.0.0.1:9738:${secret}`],
+        deps(root, [], {
+          exec: async (args) => {
+            calls.push(args.join(" "));
+            return { code: 0, stdout: STATUS_JSON, stderr: "" };
+          },
+        }),
+      ),
+    ).toBe(0);
+    const saved = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, { node: string }> };
+    expect(saved.peers["rea"]?.node).toBe("127.0.0.1");
+    // Loopback verifies nothing, so no Tailscale call is made at all.
+    expect(calls).toEqual([]);
+  });
+
+  test("a connection whose whois node matches the stored node is accepted, a different one is refused", async () => {
+    // The real transport and the real server, with only the Tailscale CLI faked: what `pair-add`
+    // stored must be exactly what the server's `whois` check compares against.
+    const root = await tempRoot();
+    const tailnet = { ...CONFIG, self: { id: "luxvtz", listen: { mode: "tailnet", port: 9737 } } };
+    await writeFile(join(root, "config.json"), JSON.stringify(tailnet));
+    const secret = generateSecret();
+    let nodeName = "desktop-96pljhh.tailffe1ba.ts.net.";
+    const exec: CliDeps["exec"] = async (args) => {
+      if (args[0] === "wait") return { code: 0, stdout: "", stderr: "" };
+      if (args[0] === "status") {
+        return {
+          code: 0,
+          stdout: tailnetStatus({
+            "nodekey:aaa": { HostName: "desktop-96pljhh", DNSName: "desktop-96pljhh.tailffe1ba.ts.net.", TailscaleIPs: ["100.108.53.30"], Online: true },
+          }),
+          stderr: "",
+        };
+      }
+      if (args[0] === "whois") return { code: 0, stdout: JSON.stringify({ Node: { StableID: "n8MZx6seAC11CNTRL", Name: nodeName } }), stderr: "" };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    };
+    const lines: string[] = [];
+    expect(await run(["pair-add", `peerbus1:desktop-96pljhh:100.108.53.30:9737:${secret}`], deps(root, lines, { exec }))).toBe(0);
+    const saved = JSON.parse(await readFile(join(root, "config.json"), "utf8")) as { peers: Record<string, { node: string }> };
+    expect(saved.peers["desktop-96pljhh"]?.node).toBe("desktop-96pljhh.tailffe1ba.ts.net");
+
+    // The real server, bound to a loopback alias because there is no tailnet here; everything
+    // else — the config, the key file, the whois hook — is what `startDaemon` really wires.
+    let listening: Awaited<ReturnType<typeof realStartServer>> | undefined;
+    const d = deps(root, lines, {
+      exec,
+      startServer: (async (options: unknown) => {
+        const real = options as Parameters<typeof realStartServer>[0];
+        listening = await realStartServer({ ...real, config: { ...real.config, self: { ...real.config.self, listen: { mode: "tailnet", port: 0 } } }, address: "127.0.0.2" });
+        return listening;
+      }) as unknown as typeof realStartServer,
+    });
+    const handle = await startDaemon(d);
+    stops.push(handle.stop);
+    const port = listening?.port ?? 0;
+    const key = deriveKey(parseSecret(secret), "luxvtz", "desktop-96pljhh", "frame-mac");
+    const ask = (id: string): Envelope => ({ id, kind: "say", from: "desktop-96pljhh", to: "luxvtz", agent: "main", text: "hi", hop: 0 });
+
+    await expect(exchange(port, key, ask("m1"))).resolves.toMatchObject({ kind: "ack", replyTo: "m1" });
+
+    nodeName = "someone-else.tailffe1ba.ts.net.";
+    await expect(exchange(port, key, ask("m2"))).resolves.toMatchObject({ kind: "error", error: { code: "peer_identity_mismatch" } });
   });
 
   test("status, inbox and stop drive the IPC client against a scripted server", async () => {

@@ -448,11 +448,35 @@ async function loadConfigOrBootstrap(deps: CliDeps, paths: Paths): Promise<Confi
   return config;
 }
 
+/**
+ * The pair code carries the host, which for a tailnet peer is its IP, while `whois` answers with
+ * the node's DNS name. In tailnet mode the node name is resolved locally from `tailscale status`,
+ * which needs no connection to the peer; `whois` is the fallback when the status map has no entry.
+ */
+async function resolveNodeName(deps: CliDeps, host: string): Promise<string> {
+  try {
+    const peers = (await status(deps.exec)).peers;
+    const found = peers.find((peer) => peer.ips.includes(host));
+    if (found !== undefined && found.dnsName.length > 0) return found.dnsName;
+  } catch {
+    // No usable status: fall through to whois.
+  }
+  try {
+    return (await whois(deps.exec, host)).node;
+  } catch {
+    // Nothing resolved the name; the host is the best guess and the first connection will say so.
+    deps.log("warn", `pair-add: no tailnet node name for ${host}; storing the host`);
+    return host;
+  }
+}
+
 async function pairAdd(deps: CliDeps, paths: Paths, code: string): Promise<Record<string, unknown>> {
   const parsed = parsePairCode(code);
   const config = await loadConfig(paths.config);
   if (parsed.selfId === config.self.id) fail("pair code names this machine");
-  config.peers[parsed.selfId] = { host: parsed.host, port: parsed.port, node: parsed.host, ask: "confirm" };
+  // Loopback has no whois and nothing to verify against, so the host is the node name there.
+  const node = config.self.listen.mode === "tailnet" ? await resolveNodeName(deps, parsed.host) : parsed.host;
+  config.peers[parsed.selfId] = { host: parsed.host, port: parsed.port, node, ask: "confirm" };
   await saveConfig(paths.config, config);
   await mkdir(paths.keys, { recursive: true, mode: 0o700 });
   const keyFile = join(paths.keys, `${parsed.selfId}.key`);
