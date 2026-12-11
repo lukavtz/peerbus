@@ -34,6 +34,7 @@ class FakeIpc implements IpcLike {
   requestError: Error | undefined;
   answer: DaemonFrame = { t: "reply", id: "x", ok: true, outcome: "delivered" };
   handler: ((frame: DaemonFrame) => void) | undefined;
+  closeHandler: (() => void) | undefined;
 
   connect(): Promise<unknown> {
     if (this.connectError !== undefined) return Promise.reject(this.connectError);
@@ -42,6 +43,15 @@ class FakeIpc implements IpcLike {
 
   onFrame(handler: (frame: DaemonFrame) => void): void {
     this.handler = handler;
+  }
+
+  onClose(handler: () => void): void {
+    this.closeHandler = handler;
+  }
+
+  /** What the socket does when it dies after the welcome. */
+  drop(): void {
+    this.closeHandler?.();
   }
 
   send(frame: ClientFrame): void {
@@ -121,7 +131,8 @@ describe("PeerBusClient", () => {
     await fake.client.connect();
     expect(fake.client.connected).toBe(true);
     expect(fake.ipc.created).toEqual([{ ipcPath: "/tmp/ipc.sock", ipcToken: "token", identity: IDENTITY }]);
-    expect(fake.timers).toHaveLength(0);
+    // Exactly one heartbeat, a third of the daemon's idle window; no retry is armed.
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000]);
   });
 
   test("hello carries the agent and the kind because the daemon routes on them", async () => {
@@ -205,7 +216,8 @@ describe("PeerBusClient", () => {
     expect(fake.client.request({ t: "status" }, 10)).rejects.toMatchObject({ code: "internal" });
     expect(fake.client.connected).toBe(false);
     expect(fake.ipc.closed).toBe(1);
-    expect(fake.timers.map((timer) => timer.ms)).toEqual([250]);
+    // The beat armed for the dead connection is still registered; the retry is the only new one.
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000, 250]);
   });
 
   test("a failed send is contained, logged and retried", async () => {
@@ -217,7 +229,7 @@ describe("PeerBusClient", () => {
     fake.client.send({ t: "delivered", ids: ["mail-1"] });
     expect(fake.logs).toEqual(["peerbus: send failed: internal"]);
     expect(fake.client.connected).toBe(false);
-    expect(fake.timers).toHaveLength(1);
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000, 250]);
   });
 
   test("a frame sent while the handshake is in flight is flushed once it lands", async () => {
@@ -251,6 +263,75 @@ describe("PeerBusClient", () => {
     await fake.runTimers();
     expect(fake.client.connected).toBe(true);
     expect(fake.ipc.sent).toEqual([]);
+  });
+
+  test("the beat keeps a live connection alive and is the only frame it sends", async () => {
+    const fake = harness();
+    await fake.client.connect();
+    const beats = fake.timers.splice(0);
+    expect(beats.map((timer) => timer.ms)).toEqual([10_000]);
+    beats[0]!.fn();
+    expect(fake.ipc.sent).toEqual([{ t: "ping" }]);
+    // It re-arms itself, so an idle session keeps beating for as long as it is connected.
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000]);
+  });
+
+  test("a socket that dies after the welcome drops the client and reconnects on the backoff", async () => {
+    const fake = harness();
+    await fake.client.connect();
+    fake.ipc.drop();
+    expect(fake.client.connected).toBe(false);
+    // Offline until it is back: a request reports the tool as unsupported rather than writing.
+    expect(fake.client.request({ t: "status" }, 10)).rejects.toMatchObject({ code: "unsupported", detail: OFFLINE });
+    expect(fake.ipc.requested).toEqual([]);
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000, 250]);
+    await fake.runTimers();
+    expect(fake.client.connected).toBe(true);
+    expect(fake.ipc.created).toHaveLength(2);
+  });
+
+  test("a beat armed before a drop does not fire against the dead client", async () => {
+    const fake = harness();
+    await fake.client.connect();
+    const beats = fake.timers.splice(0);
+    fake.ipc.drop();
+    beats[0]!.fn();
+    expect(fake.ipc.sent).toEqual([]);
+    expect(fake.client.connected).toBe(false);
+    // One reconnect, one beat: the void beat neither sent nor re-armed.
+    await fake.runTimers();
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000]);
+  });
+
+  test("close() stops the beat for good: none is sent and none is scheduled", async () => {
+    const fake = harness();
+    await fake.client.connect();
+    const beats = fake.timers.splice(0);
+    fake.client.close();
+    beats[0]!.fn();
+    expect(fake.ipc.sent).toEqual([]);
+    expect(fake.timers).toEqual([]);
+    // The beat of a connection opened later still sends nothing, and `close()` schedules nothing.
+    await fake.client.connect();
+    const later = fake.timers.splice(0);
+    expect(later.map((timer) => timer.ms)).toEqual([10_000]);
+    fake.client.close();
+    later[0]!.fn();
+    expect(fake.ipc.sent).toEqual([]);
+    expect(fake.timers).toEqual([]);
+  });
+
+  test("a ping whose send fails drops the connection and arms no beat for it", async () => {
+    const fake = harness();
+    await fake.client.connect();
+    const beats = fake.timers.splice(0);
+    fake.ipc.send = () => {
+      throw new PeerBusError("internal", "not connected");
+    };
+    beats[0]!.fn();
+    expect(fake.logs).toEqual(["peerbus: send failed: internal"]);
+    expect(fake.client.connected).toBe(false);
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([250]);
   });
 
   test("a missing daemon.json schedules a retry with the backoff sequence", async () => {
@@ -294,7 +375,8 @@ describe("PeerBusClient", () => {
     await fake.client.connect();
     fake.ready.value = undefined;
     fake.client.close();
-    expect(fake.timers).toHaveLength(0);
+    // One beat per successful connection, none re-armed by the close.
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000, 10_000]);
   });
 
   test("close drops the client and stops retrying", async () => {
@@ -303,7 +385,8 @@ describe("PeerBusClient", () => {
     fake.client.close();
     expect(fake.client.connected).toBe(false);
     expect(fake.ipc.closed).toBe(1);
-    expect(fake.timers).toHaveLength(0);
+    // The beat armed before the close is still registered, and `close()` re-arms nothing.
+    expect(fake.timers.map((timer) => timer.ms)).toEqual([10_000]);
     // A scheduled retry that fires after close must not reconnect.
     await fake.client.connect();
     fake.ready.value = undefined;

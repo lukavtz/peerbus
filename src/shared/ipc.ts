@@ -63,6 +63,10 @@ export interface StopFrame {
   t: "stop";
   id?: string;
 }
+/** Proves the session is alive; it carries nothing and the daemon answers nothing. */
+export interface PingFrame {
+  t: "ping";
+}
 /** `reply` travels both ways: the daemon answers `say`/`ask`, the session answers `ask.in`. */
 export type ClientFrame =
   | HelloFrame
@@ -74,6 +78,7 @@ export type ClientFrame =
   | ConsentFrame
   | PullFrame
   | StopFrame
+  | PingFrame
   | ReplyFrame;
 
 export interface HelloReply {
@@ -179,6 +184,7 @@ const KEYS: Record<string, Readonly<Record<string, true>>> = {
   inbox: { t: true, id: true, limit: true },
   pull: { t: true, id: true, limit: true },
   stop: { t: true, id: true },
+  ping: { t: true },
   delivered: { t: true, ids: true },
   "status:request": { t: true, id: true },
   "status:daemon": {
@@ -349,6 +355,9 @@ export function parseFrame(line: Buffer): IpcFrame {
       if (root["id"] !== undefined) frame.id = str(root["id"], "stop.id");
       return frame;
     }
+    case "ping":
+      checkKeys(root, KEYS["ping"]!, "ping");
+      return { t: "ping" };
     case "delivered":
       checkKeys(root, KEYS["delivered"]!, "delivered");
       return { t: "delivered", ids: strings(root["ids"], "delivered.ids") };

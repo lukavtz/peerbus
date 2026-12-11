@@ -45,6 +45,7 @@ export class IpcClient {
   readonly #pending = new Map<string, Pending>();
   #socket: Socket | undefined;
   #handler: ((frame: DaemonFrame) => void) | undefined;
+  #onClose: (() => void) | undefined;
   #welcome: Promise<WelcomeFrame> | undefined;
   #welcomed = false;
 
@@ -68,6 +69,14 @@ export class IpcClient {
       socket.on("connect", () => socket.write(encodeIpcFrame(this.#hello())));
       socket.on("data", (chunk: Buffer) => this.#onData(chunk, resolve, refused));
       const failed = (error: PeerBusError): void => {
+        // After the welcome nothing rejects, but the owner must learn that the socket died:
+        // pending requests fail now, later frames are refused, and the owner reconnects.
+        if (this.#welcomed) {
+          this.#welcomed = false;
+          this.#fail(error);
+          this.#onClose?.();
+          return;
+        }
         this.#fail(error);
         refused(error);
       };
@@ -79,6 +88,11 @@ export class IpcClient {
 
   onFrame(handler: (frame: DaemonFrame) => void): void {
     this.#handler = handler;
+  }
+
+  /** The socket died after the welcome; a deliberate `close()` never reports it. */
+  onClose(handler: () => void): void {
+    this.#onClose = handler;
   }
 
   send(frame: ClientFrame): void {
@@ -104,6 +118,8 @@ export class IpcClient {
 
   /** Fails every pending request and half-closes, so a frame written just before still reaches the daemon. */
   close(): void {
+    // Not a dropped connection: the socket events that follow must not be reported as one.
+    this.#welcomed = false;
     this.#fail(new PeerBusError("internal", "ipc client closed"));
     this.#socket?.end();
   }
