@@ -24,6 +24,7 @@ import { startServer as realStartServer } from "../../../src/daemon/server.ts";
 import { deriveKey, parseSecret } from "../../../src/daemon/auth.ts";
 import { decodeFrame, encodeFrame, FrameReader } from "../../../src/protocol/frame.ts";
 import { IpcClient } from "../../../src/shared/ipc-client.ts";
+import { Lifecycle } from "../../../src/daemon/lifecycle.ts";
 import type { TransportHooks } from "../../../src/daemon/main.ts";
 import { encodeIpcFrame, parseFrame, type DaemonFrame, type IpcFrame } from "../../../src/shared/ipc.ts";
 
@@ -67,7 +68,8 @@ async function fakeIpc(root: string, answer: (frame: IpcFrame) => DaemonFrame): 
   });
   servers.push(server);
   await new Promise<void>((resolve) => server.listen(path, () => resolve()));
-  await writeFile(join(root, "run", "daemon.json"), JSON.stringify({ pid: 1, ipcPath: path, ipcToken: token, listen: "x", startedAt: 0 }));
+  // The record of a daemon that is running, so `readReady()` hands it back: the pid has to exist.
+  await writeFile(join(root, "run", "daemon.json"), JSON.stringify({ pid: process.pid, ipcPath: path, ipcToken: token, listen: "x", startedAt: 0 }));
   return { path, token, received };
 }
 
@@ -142,7 +144,7 @@ function deps(root: string, lines: string[], overrides: Partial<CliDeps> = {}): 
     log: () => {},
     platform: process.platform,
     username: "test",
-    pid: 4242,
+    pid: process.pid,
     scheduler: { setTimeout: () => ({ cancel: () => {} }) },
     idleExitMs: 900_000,
     gcIntervalMs: 600_000,
@@ -556,6 +558,19 @@ describe("run", () => {
       expect(lines).toHaveLength(1);
       expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "unsupported" } });
     }
+  });
+
+  test("a record left by a daemon that died is gone, so the commands report no daemon", async () => {
+    const root = await tempRoot();
+    await mkdir(join(root, "run"), { recursive: true });
+    const readyPath = join(root, "run", "daemon.json");
+    await writeFile(readyPath, JSON.stringify({ pid: 2_147_483_646, ipcPath: join(root, "run", "ipc.sock"), ipcToken: "t", listen: "x", startedAt: 0 }));
+    const lines: string[] = [];
+    expect(await run(["status"], deps(root, lines))).toBe(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: { code: "unsupported" } });
+    // The stale record is gone, so the next `serve` starts from a clean root.
+    await expect(stat(readyPath)).rejects.toThrow();
+    await new Lifecycle(root, deps(root, lines).nowMs).acquire();
   });
 
   test("serve without a config exits 2", async () => {
@@ -1008,7 +1023,7 @@ describe("startDaemon and the IPC commands", () => {
     const lines: string[] = [];
     const { d, sent } = await boot(root, lines);
     const daemonJson = JSON.parse(await readFile(join(root, "run", "daemon.json"), "utf8")) as { ipcToken: string; ipcPath: string; pid: number; listen: string };
-    expect(daemonJson).toMatchObject({ ipcToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), pid: 4242, listen: "127.0.0.1:9737" });
+    expect(daemonJson).toMatchObject({ ipcToken: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), pid: process.pid, listen: "127.0.0.1:9737" });
 
     const serveLines: string[] = [];
     expect(await run(["serve"], { ...d, out: (line) => serveLines.push(line) })).toBe(2); // the lock is held
@@ -1016,7 +1031,7 @@ describe("startDaemon and the IPC commands", () => {
 
     lines.length = 0;
     expect(await run(["status"], d)).toBe(0);
-    expect(JSON.parse(lines[0]!)).toMatchObject({ t: "status", self: "luxvtz", peers: ["rea"], mode: "loopback", listen: "127.0.0.1:9737", pid: 4242 });
+    expect(JSON.parse(lines[0]!)).toMatchObject({ t: "status", self: "luxvtz", peers: ["rea"], mode: "loopback", listen: "127.0.0.1:9737", pid: process.pid });
 
     lines.length = 0;
     expect(await run(["send", "rea", "ping", "--agent", "main"], d)).toBe(0);
@@ -1131,7 +1146,7 @@ describe("startDaemon and the IPC commands", () => {
     expect(logs).toContain("warn: consent answer refused for gone");
     expect(logs).toContain("warn: reply refused for gone");
     client.close();
-    expect(d.pid).toBe(4242);
+    expect(d.pid).toBe(process.pid);
   });
 
   test("the idle exit fires once nothing is connected and re-arms while a session is", async () => {
@@ -1203,7 +1218,7 @@ describe("startDaemon and the IPC commands", () => {
     expect(await run(["serve"], { ...d, onShutdown: () => void (stopped = true) })).toBe(0);
     expect(lines).toHaveLength(1);
     const ready = JSON.parse(lines[0]!) as { listening: string; ipc: string; pid: number };
-    expect(ready).toEqual({ listening: "127.0.0.1:9737", ipc: expect.any(String), pid: 4242 });
+    expect(ready).toEqual({ listening: "127.0.0.1:9737", ipc: expect.any(String), pid: process.pid });
 
     lines.length = 0;
     expect(await run(["stop"], d)).toBe(0);

@@ -7,6 +7,9 @@ import { PeerBusError } from "../../../src/protocol/errors.ts";
 
 const roots: string[] = [];
 
+/** Above every pid an OS hands out, so no process can ever own it. */
+const DEAD_PID = 2_147_483_646;
+
 afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
@@ -98,8 +101,8 @@ describe("Lifecycle", () => {
     const root = await tempRoot();
     const lifecycle = new Lifecycle(root, () => 1_700_000_000_000);
     await lifecycle.acquire();
-    const ready = await lifecycle.writeReady({ pid: 42, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "100.64.0.1:9737" });
-    expect(ready).toEqual({ pid: 42, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "100.64.0.1:9737", startedAt: 1_700_000_000_000 });
+    const ready = await lifecycle.writeReady({ pid: process.pid, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "100.64.0.1:9737" });
+    expect(ready).toEqual({ pid: process.pid, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "100.64.0.1:9737", startedAt: 1_700_000_000_000 });
     expect(await lifecycle.readReady()).toEqual(ready);
     if (process.platform !== "win32") expect((await stat(lifecycle.readyPath)).mode & 0o777).toBe(0o600);
 
@@ -116,10 +119,52 @@ describe("Lifecycle", () => {
     await lifecycle.acquire();
     await writeFile(lifecycle.readyPath, "{");
     expect(await lifecycle.readReady()).toBeUndefined();
+    // A file nobody can read is left alone: it may be the half-written record of a daemon starting.
+    await expect(stat(lifecycle.readyPath)).resolves.toBeDefined();
     await writeFile(lifecycle.readyPath, JSON.stringify({ pid: 1, ipcPath: "p" }));
     expect(await lifecycle.readReady()).toBeUndefined();
     await writeFile(lifecycle.readyPath, JSON.stringify({ pid: "1", ipcPath: "p", ipcToken: "t", listen: "l", startedAt: 0 }));
     expect(await lifecycle.readReady()).toBeUndefined();
+  });
+
+  test("a ready file whose pid is dead is treated as absent", async () => {
+    const root = await tempRoot();
+    const lifecycle = new Lifecycle(root, () => 1);
+    await lifecycle.acquire();
+    // What a daemon that died without releasing leaves behind: its lock and its record.
+    await writeFile(lifecycle.lockPath, `${DEAD_PID}\n`);
+    await writeFile(lifecycle.readyPath, JSON.stringify({ pid: DEAD_PID, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "x", startedAt: 1 }));
+
+    expect(await lifecycle.readReady()).toBeUndefined();
+    await expect(stat(lifecycle.readyPath)).rejects.toThrow();
+    await expect(stat(lifecycle.lockPath)).rejects.toThrow();
+
+    // Reading it again is the same answer, and the root is free for the next daemon.
+    expect(await lifecycle.readReady()).toBeUndefined();
+    await new Lifecycle(root, () => 1).acquire();
+  });
+
+  test("a dead pid never takes a lock that belongs to someone else", async () => {
+    const root = await tempRoot();
+    const lifecycle = new Lifecycle(root, () => 1);
+    await lifecycle.acquire(); // the lock of this process
+    await writeFile(lifecycle.readyPath, JSON.stringify({ pid: DEAD_PID, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "x", startedAt: 1 }));
+
+    expect(await lifecycle.readReady()).toBeUndefined();
+    await expect(stat(lifecycle.readyPath)).rejects.toThrow();
+    expect(await readFile(lifecycle.lockPath, "utf8")).toBe(`${process.pid}\n`);
+  });
+
+  test("a ready file whose pid is alive is returned", async () => {
+    const root = await tempRoot();
+    const lifecycle = new Lifecycle(root, () => 1_700_000_000_000);
+    await lifecycle.acquire();
+    const record = { pid: process.pid, ipcPath: "/run/ipc.sock", ipcToken: "tok", listen: "100.64.0.1:9737", startedAt: 1_700_000_000_000 };
+    await writeFile(lifecycle.readyPath, JSON.stringify(record));
+
+    expect(await lifecycle.readReady()).toEqual(record);
+    expect(JSON.parse(await readFile(lifecycle.readyPath, "utf8"))).toEqual(record);
+    expect(await readFile(lifecycle.lockPath, "utf8")).toBe(`${process.pid}\n`);
   });
 
   test("idle exit fires after the delay and is deferred while busy", () => {

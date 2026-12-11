@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { Config } from "../../../src/daemon/config.ts";
 import { ConsentGate, type ConsentResult } from "../../../src/daemon/consent.ts";
+import { Lifecycle } from "../../../src/daemon/lifecycle.ts";
 import type { Paths } from "../../../src/daemon/main.ts";
 import type { Envelope } from "../../../src/protocol/envelope.ts";
 import { PeerBusError } from "../../../src/protocol/errors.ts";
@@ -550,6 +551,36 @@ describe("offline", () => {
     expect(fake.spawned[0]![1]).toEndWith(join("main.ts"));
     expect(fake.host.notes).toEqual([]);
     expect(fake.host.timers).toEqual([]);
+  });
+
+  test("the extension spawns a daemon when the ready file is stale", async () => {
+    let now = 0;
+    const paths = await tempPaths();
+    const stale = join(paths.root, "run", "daemon.json");
+    await mkdir(join(paths.root, "run"), { recursive: true });
+    // What a daemon that died without releasing leaves behind.
+    await writeFile(stale, `${JSON.stringify({ pid: 2_147_483_646, ipcPath: join(paths.root, "run", "ipc.sock"), ipcToken: "stale", listen: "127.0.0.1:9737", startedAt: 1 })}\n`);
+    const lifecycle = new Lifecycle(paths.root, () => Date.now());
+    const fake = await setup(
+      { timers: "immediate" },
+      {
+        paths,
+        nowMs: () => (now += 1_000),
+        readReady: async () => {
+          const ready = await lifecycle.readReady();
+          return ready === undefined ? undefined : { ipcPath: ready.ipcPath, ipcToken: ready.ipcToken };
+        },
+      },
+    );
+
+    await fake.fire("session_start");
+    // The dead record reads as no daemon, so the session starts one instead of reporting offline
+    // forever; the scripted spawn writes no record, so the wait for one runs out.
+    expect(fake.spawned).toHaveLength(1);
+    expect(fake.spawned[0]![0]).toBe("bun");
+    expect(fake.spawned[0]![2]).toBe("serve");
+    await expect(stat(stale)).rejects.toThrow();
+    expect(fake.host.notes[0]![0]).toContain("the daemon did not start");
   });
 
   test("the configured script is used when the bundled one is missing", async () => {

@@ -88,7 +88,14 @@ export class Lifecycle {
       ) {
         return undefined;
       }
-      return { pid: raw.pid, ipcPath: raw.ipcPath, ipcToken: raw.ipcToken, listen: raw.listen, startedAt: raw.startedAt };
+      const ready: DaemonInfo = { pid: raw.pid, ipcPath: raw.ipcPath, ipcToken: raw.ipcToken, listen: raw.listen, startedAt: raw.startedAt };
+      if (isAlive(ready.pid)) return ready;
+      // A daemon that died without releasing would keep every reader offline for good: what it
+      // left behind reads as no daemon at all, so the next caller starts one. A file that cannot
+      // be parsed is left alone, because it may be the half-written record of a daemon starting.
+      await rm(this.readyPath, { force: true });
+      if ((await this.#lockHolder()) === ready.pid) await rm(this.lockPath, { force: true });
+      return undefined;
     } catch {
       return undefined;
     }
