@@ -3,7 +3,7 @@ import { PeerBusError, type PeerBusCode } from "../protocol/errors.ts";
 import { ASK_TIMEOUT_MS, SAY_TOOL_WAIT_MS } from "../protocol/limits.ts";
 import type { RequestFrame } from "../shared/ipc-client.ts";
 import type { AskFrame, ClientFrame, DaemonFrame, SayFrame } from "../shared/ipc.ts";
-import { renderAnswer, renderMail } from "./deliver.ts";
+import { renderAnswer, renderMail, sanitizeForTerminal } from "./deliver.ts";
 
 export interface ToolClient {
   request(frame: RequestFrame, timeoutMs: number): Promise<DaemonFrame>;
@@ -14,6 +14,16 @@ export interface ToolResult {
   content: [{ type: "text"; text: string }];
   details?: unknown;
   isError?: boolean;
+}
+
+/**
+ * Display-only: the card goes through the one sanitizer, while `content` still reaches the model
+ * intact. OMP's generic card draws result text through its `ansi` node, which keeps SGR
+ * sequences and only screens the rest, so the guarantee has to be applied on this side.
+ */
+function peerTextCard(result: { content: readonly { type: string; text?: string }[] }): { render(width: number): string[] } {
+  const text = result.content.map((block) => (block.type === "text" ? (block.text ?? "") : "")).join("\n");
+  return { render: (width: number) => sanitizeForTerminal(text).split("\n").map((line) => line.slice(0, width)) };
 }
 
 export const INBOX_LIMIT = 50;
@@ -48,13 +58,19 @@ export function registerTools(pi: ExtensionAPI, client: ToolClient, nodeOf: (pee
   const sayParams = z.object({
     to: z.string().describe("peer id"),
     text: z.string().describe("message body"),
-    agent: z.string().optional().describe("agent name on the receiving machine; omit for the inbox"),
+    agent: z
+      .string()
+      .optional()
+      .describe(
+        "agent name on the receiving machine; naming an agent wakes that agent at its next step boundary, omitting it leaves the mail in the peer's spool and wakes nobody until that machine drains its inbox",
+      ),
     file: z.string().optional().describe("local file to attach by reference"),
   });
   pi.registerTool({
     name: "peerbus_say",
     label: "PeerBus say",
-    description: "Send mail to a peer agent over the tailnet; reports delivered, duplicate, pending or rejected.",
+    description:
+      "Send mail to a peer machine over the tailnet and report how far it got. Use it to tell another agent something, and `peerbus_ask` instead when you need an answer from that machine's model, `peerbus_inbox` to read mail that arrived for you. `agent` decides delivery: naming one wakes that agent at its next step boundary, omitting it stores the mail in the peer's spool for whoever drains the inbox there. The outcome is one of delivered (the peer acknowledged), duplicate (the peer already holds this envelope, exactly one copy), pending (no acknowledgement yet; the daemon keeps retrying, so report it as pending) or rejected (the peer refused it and the error carries the code).",
     parameters: sayParams,
     approval: "exec",
     async execute(_toolCallId, params) {
@@ -80,9 +96,11 @@ export function registerTools(pi: ExtensionAPI, client: ToolClient, nodeOf: (pee
   pi.registerTool({
     name: "peerbus_ask",
     label: "PeerBus ask",
-    description: "Ask a peer's model through a side turn that leaves its session and history untouched.",
+    description:
+      "Ask a peer's model one question through a side turn and return its answer. The answer is paid for by the receiving machine's owner and needs their consent, so it can come back refused. The peer's session and history are untouched: it answers from a throwaway turn, never from its work. Use `peerbus_say` instead when you only want to tell the peer something.",
     parameters: askParams,
     approval: "exec",
+    renderResult: (result) => peerTextCard(result),
     async execute(_toolCallId, params) {
       const frame: AskFrame = { t: "ask", to: params.to, text: params.question };
       if (params.maxTokens !== undefined) frame.maxTokens = params.maxTokens;
@@ -100,9 +118,11 @@ export function registerTools(pi: ExtensionAPI, client: ToolClient, nodeOf: (pee
   pi.registerTool({
     name: "peerbus_inbox",
     label: "PeerBus inbox",
-    description: "Read undelivered mail from the spool and mark what it returns as delivered.",
+    description:
+      "Read undelivered mail from the spool and mark what it returns as delivered. An empty `items` with entries in `skipped` means the mail exists and is addressed to another agent, not that the spool is empty.",
     parameters: inboxParams,
     approval: "read",
+    renderResult: (result) => peerTextCard(result),
     async execute(_toolCallId, params) {
       const answer = await call(client, { t: "inbox", limit: params.limit ?? INBOX_LIMIT }, CONTROL_TIMEOUT_MS);
       if ("content" in answer) return answer;
