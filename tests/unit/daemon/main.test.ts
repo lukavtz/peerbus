@@ -510,7 +510,13 @@ describe("run", () => {
         return { t: "status", self: "luxvtz", peers: ["rea"], mode: "loopback", listen: "100.64.0.5:9737", connections: 1, clients: 2, pid: 7, startedAt: 9 };
       }
       if (frame.t === "inbox") {
-        return { t: "inbox.items", items: [{ envelope: { id: "m1", kind: "inbox", from: "rea", to: "luxvtz", hop: 0, text: "hi" } }], scanned: 4, truncated: true };
+        return {
+          t: "inbox.items",
+          items: [{ envelope: { id: "m1", kind: "inbox", from: "rea", to: "luxvtz", hop: 0, text: "hi" } }],
+          scanned: 4,
+          truncated: true,
+          skipped: [{ id: "m2", agent: "main" }],
+        };
       }
       return { t: "reply", id: "ok", ok: true };
     });
@@ -522,7 +528,7 @@ describe("run", () => {
 
     lines.length = 0;
     expect(await run(["inbox", "--limit", "2"], deps(root, lines))).toBe(0);
-    expect(JSON.parse(lines[0]!)).toMatchObject({ scanned: 4, truncated: true });
+    expect(JSON.parse(lines[0]!)).toMatchObject({ scanned: 4, truncated: true, skipped: [{ id: "m2", agent: "main" }] });
 
     lines.length = 0;
     expect(await run(["stop"], deps(root, lines))).toBe(0);
@@ -1037,7 +1043,7 @@ describe("startDaemon and the IPC commands", () => {
 
     lines.length = 0;
     expect(await run(["inbox", "--limit", "3"], d)).toBe(0);
-    expect(JSON.parse(lines[0]!)).toEqual({ items: [], scanned: 0, truncated: false });
+    expect(JSON.parse(lines[0]!)).toEqual({ items: [], scanned: 0, truncated: false, skipped: [], addressed: [] });
 
     lines.length = 0;
     expect(await run(["stop"], d)).toBe(0);

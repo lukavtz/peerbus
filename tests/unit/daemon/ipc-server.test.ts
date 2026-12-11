@@ -386,6 +386,74 @@ describe("IpcServer", () => {
     expect(subItems.map((item) => item.envelope.id)).toEqual(["c"]);
   });
 
+  test("a client that is not the addressee sees the mail as skipped, not as an empty spool", async () => {
+    const h = await harness();
+    h.mailbox = { items: [envelope("a", "main")], scanned: 1, truncated: false };
+    const cli = await connect(h.path, hello("cli", "main"));
+    await cli.waitFor(1);
+    cli.write({ t: "inbox", id: "i1", limit: 10 });
+    await cli.waitFor(2);
+    expect(cli.frames[1]).toMatchObject({
+      t: "inbox.items",
+      id: "i1",
+      items: [],
+      scanned: 1,
+      truncated: false,
+      skipped: [{ id: "a", agent: "main" }],
+    });
+    // Only ids and agent names travel: never the envelope text or a blob path.
+    expect(JSON.stringify(cli.frames[1])).not.toContain("hi a");
+
+    // The skipped envelope was never handed over, so this client cannot consume it.
+    cli.write({ t: "delivered", ids: ["a"] });
+    await until(
+      () => h.logs.includes("ipc delivered refused: id not handed to this session"),
+      "the foreign `delivered` was refused",
+    );
+    expect(h.marked).toHaveLength(0);
+    expect(h.mailbox.items.map((item) => item.id)).toEqual(["a"]);
+
+    // An empty journal is unambiguous: nothing scanned, nothing skipped.
+    h.mailbox = { items: [], scanned: 0, truncated: false };
+    cli.write({ t: "inbox", id: "i2", limit: 10 });
+    await cli.waitFor(3);
+    expect(cli.frames[2]).toMatchObject({ items: [], scanned: 0, skipped: [] });
+
+    // The addressee still gets its own mail in `items` and may mark exactly that delivered.
+    h.mailbox = { items: [envelope("a", "main")], scanned: 1, truncated: false };
+    const main = await connect(h.path, hello("main", "main"));
+    await main.waitFor(1);
+    main.write({ t: "inbox", id: "i3", limit: 10 });
+    await main.waitFor(2);
+    expect(main.frames[1]).toMatchObject({ items: [{ envelope: { id: "a" } }], skipped: [] });
+    main.write({ t: "delivered", ids: ["a"] });
+    await until(() => h.marked.length === 1, "the addressee marked its envelope delivered");
+    expect(h.marked[0]).toEqual({ ids: ["a"], sessionId: "session-main" });
+    expect(h.mailbox.items).toHaveLength(0);
+  });
+
+  test("an envelope already handed to a live session is skipped for everyone else", async () => {
+    const h = await harness();
+    h.mailbox = { items: [envelope("m1", "main")], scanned: 1, truncated: false };
+    const first = await connect(h.path, hello("main", "main"));
+    await first.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+    expect(await h.server.pushMail(envelope("m1", "main"))).toBe(true);
+    await first.waitFor(2);
+
+    // The drain must not hand a second copy to the other session, and says why it did not.
+    second.write({ t: "inbox", id: "i1", limit: 10 });
+    await second.waitFor(2);
+    expect(second.frames[1]).toMatchObject({ items: [], scanned: 1, skipped: [{ id: "m1", agent: "main" }] });
+    second.write({ t: "delivered", ids: ["m1"] });
+    await until(
+      () => h.logs.includes("ipc delivered refused: id not handed to this session"),
+      "the second session's `delivered` was refused",
+    );
+    expect(h.marked).toHaveLength(0);
+  });
+
   test("status answers any client and reports the live client count", async () => {
     const h = await harness();
     const peer = await connect(h.path, hello("main", "main"));

@@ -124,7 +124,7 @@ describe("parseFrame", () => {
       { t: "ask.in", id: "i", from: "rea", node: "n", maxTokens: 8, consentRequired: true, questionSha256: "a".repeat(64), question: "why?" },
       { t: "reply", id: "r", ok: false, code: "timeout" },
       { t: "reply", id: "r", ok: true, outcome: "duplicate" },
-      { t: "inbox.items", id: "i", items: [], scanned: 0, truncated: false },
+      { t: "inbox.items", id: "i", items: [], scanned: 0, truncated: false, skipped: [] },
       { t: "error", id: "e", code: "internal", message: "boom" },
       { t: "mail", envelope: { id: "m", kind: "say", from: "rea", to: "luxvtz", agent: "main", text: "hi", hop: 0 } },
     ];

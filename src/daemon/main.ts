@@ -508,8 +508,13 @@ function describe(frame: DaemonFrame): Record<string, unknown> {
   switch (frame.t) {
     case "reply":
       return frame.outcome !== undefined ? { outcome: frame.outcome } : { ok: frame.ok, text: frame.text, code: frame.code };
-    case "inbox.items":
-      return { items: frame.items, scanned: frame.scanned, truncated: frame.truncated };
+    case "inbox.items": {
+      // Mail addressed to another agent is reported, so an empty `items` never reads as an empty spool.
+      const byAgent = new Map<string, number>();
+      for (const entry of frame.skipped ?? []) byAgent.set(entry.agent, (byAgent.get(entry.agent) ?? 0) + 1);
+      const addressed = [...byAgent].map(([agent, count]) => `${count} envelope${count === 1 ? "" : "s"} addressed to agent ${agent}`);
+      return { items: frame.items, scanned: frame.scanned, truncated: frame.truncated, skipped: frame.skipped ?? [], addressed };
+    }
     case "error":
       return { error: { code: frame.code, message: frame.message } };
     default:
