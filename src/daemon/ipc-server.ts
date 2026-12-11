@@ -18,6 +18,7 @@ import {
   type ListenMode,
   type MailItem,
   type SendOutcome,
+  type SkippedItem,
 } from "../shared/ipc.ts";
 import { SendQueue } from "./auth.ts";
 import type { Scheduler } from "./lifecycle.ts";
@@ -433,17 +434,23 @@ export class IpcServer {
     }
     const { items, scanned, truncated } = await this.#deps.mailbox.undelivered(limit);
     const withPaths: MailItem[] = [];
+    const skipped: SkippedItem[] = [];
     for (const envelope of items) {
       // Already handed to a live session: a second copy here would spend the tokens twice.
-      if (this.#queue.has(envelope.id)) continue;
-      if (envelope.agent === undefined ? client.kind !== "main" : envelope.agent !== client.agent) continue;
+      const inFlight = this.#queue.has(envelope.id);
+      if (inFlight || (envelope.agent === undefined ? client.kind !== "main" : envelope.agent !== client.agent)) {
+        // Not this client's mail to read: report it, so an empty `items` never looks like an empty
+        // spool. It is not handed over, so this client cannot ack it.
+        skipped.push({ id: envelope.id, agent: envelope.agent ?? "(inbox)" });
+        continue;
+      }
       const item: MailItem = { envelope };
       const blobPath = envelope.blob === undefined ? undefined : await this.#deps.blobPath(envelope.blob.sha256);
       if (blobPath !== undefined) item.blobPath = blobPath;
       client.handed.add(envelope.id);
       withPaths.push(item);
     }
-    this.#write(client, { t: "inbox.items", id, items: withPaths, scanned, truncated });
+    this.#write(client, { t: "inbox.items", id, items: withPaths, scanned, truncated, skipped });
   }
 
   async #delivered(client: Client, ids: readonly string[]): Promise<void> {

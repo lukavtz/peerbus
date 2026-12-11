@@ -115,12 +115,22 @@ export interface ReplyFrame {
   code?: PeerBusCode;
   outcome?: SendOutcome;
 }
+/** An undelivered envelope this client may not read: id and addressee only, never its text or blob. */
+export interface SkippedItem {
+  id: string;
+  agent: string;
+}
 export interface InboxItemsFrame {
   t: "inbox.items";
   id?: string;
   items: MailItem[];
   scanned: number;
   truncated: boolean;
+  /**
+   * Envelopes that exist and are undelivered but addressed to another agent, so `items` is never
+   * ambiguous. The daemon always sends it; a peer that omits it is treated as having skipped nothing.
+   */
+  skipped?: SkippedItem[];
 }
 export interface StatusFrame {
   t: "status";
@@ -198,7 +208,7 @@ const KEYS: Record<string, Readonly<Record<string, true>>> = {
     agent: true,
   },
   reply: { t: true, id: true, ok: true, text: true, code: true, outcome: true },
-  "inbox.items": { t: true, id: true, items: true, scanned: true, truncated: true },
+  "inbox.items": { t: true, id: true, items: true, scanned: true, truncated: true, skipped: true },
   error: { t: true, id: true, code: true, message: true },
 };
 
@@ -410,6 +420,15 @@ export function parseFrame(line: Buffer): IpcFrame {
         scanned: int(root["scanned"], "inbox.items.scanned", 0, Number.MAX_SAFE_INTEGER),
         truncated: bool(root["truncated"], "inbox.items.truncated"),
       };
+      const skipped = root["skipped"];
+      if (skipped !== undefined) {
+        if (!Array.isArray(skipped)) fail("inbox.items.skipped must be an array");
+        frame.skipped = skipped.map((entry, index) => {
+          const raw = object(entry, `inbox.items.skipped[${index}]`);
+          checkKeys(raw, { id: true, agent: true }, `inbox.items.skipped[${index}]`);
+          return { id: str(raw["id"], "skipped.id"), agent: str(raw["agent"], "skipped.agent") };
+        });
+      }
       if (root["id"] !== undefined) frame.id = str(root["id"], "inbox.items.id");
       return frame;
     }
