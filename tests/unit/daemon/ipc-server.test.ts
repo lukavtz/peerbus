@@ -586,6 +586,79 @@ describe("IpcServer", () => {
     expect(fourth.frames).toHaveLength(1);
   });
 
+  test("a heartbeat keeps an idle session connected and leaves its mail and grants alone", async () => {
+    // The real socket idle clock: a session that beats every third of the window stays connected.
+    const h = await harness({ idleTimeoutMs: 120 });
+    h.mailbox = { items: [envelope("a", "main")], scanned: 1, truncated: false };
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+    peer.write({ t: "inbox", id: "i1", limit: 10 });
+    await peer.waitFor(2);
+    expect(h.server.clients).toBe(1);
+
+    const beating = beat(peer);
+    // Real wall clock on purpose: the socket idle timer inside the server cannot be faked here.
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    clearInterval(beating);
+    expect(peer.closed).toBe(false);
+    expect(h.server.clients).toBe(1);
+
+    // A heartbeat answers nothing, creates no spool entry and touches no grant.
+    expect(peer.frames.map((frame) => frame.t)).toEqual(["welcome", "inbox.items"]);
+    expect(h.consents).toEqual([]);
+    expect(h.replies).toEqual([]);
+    expect(h.marked).toEqual([]);
+
+    // The connection still serves a request after the idle window would have reaped it.
+    peer.write({ t: "status", id: "s1" });
+    await peer.waitFor(3);
+    expect(peer.frames[2]).toMatchObject({ t: "status", id: "s1", clients: 1 });
+  });
+
+  test("a heartbeat cannot mark an envelope delivered or consume a consent grant", async () => {
+    const h = await harness();
+    h.mailbox = { items: [envelope("a", "main")], scanned: 1, truncated: false };
+    const peer = await connect(h.path, hello("main", "main"));
+    await peer.waitFor(1);
+
+    // `ping` takes no field at all, so no id can ride on it.
+    peer.write({ t: "ping" });
+    peer.raw('{"t":"ping","id":"c1","ids":["a"],"allow":true}\n');
+    await peer.waitFor(2);
+    expect(peer.frames[1]).toMatchObject({ t: "error", code: "bad_frame" });
+    await waitClosed(peer, "the ping carrying fields closed the socket");
+
+    // Nothing was delivered and no grant was created, so a later `delivered` is refused as usual.
+    expect(h.marked).toEqual([]);
+    expect(h.consents).toEqual([]);
+    expect(h.mailbox.items.map((item) => item.id)).toEqual(["a"]);
+    expect(h.server.clients).toBe(0);
+  });
+
+  test("a client that stops beating is still reaped and its queued envelope reaches the next one", async () => {
+    // The idle window is the socket's own real timer, so this reaping cannot be driven by a clock.
+    const h = await harness({ idleTimeoutMs: 60 });
+    const first = await connect(h.path, hello("main", "main"));
+    await first.waitFor(1);
+    const second = await connect(h.path, hello("main", "main"));
+    await second.waitFor(1);
+    const beats = [beat(first), beat(second)];
+
+    expect(await h.server.pushMail(envelope("m1"))).toBe(true);
+    await first.waitFor(2);
+    expect(first.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+
+    // A beat is not a lease: silence past the window still reaps the session, and its envelope
+    // goes to the one that is still alive.
+    clearInterval(beats[0]!);
+    await waitClosed(first, "the silent session was reaped by the idle timeout");
+    await second.waitFor(2);
+    expect(second.frames[1]).toMatchObject({ t: "mail", envelope: { id: "m1" } });
+    expect(h.server.clients).toBe(1);
+    expect(h.marked).toEqual([]);
+    clearInterval(beats[1]!);
+  });
+
   test("pull is honoured only for the primary client", async () => {
     const h = await harness();
     h.mailbox = { items: [envelope("a")], scanned: 1, truncated: false };
@@ -882,6 +955,11 @@ async function until(predicate: () => boolean, describe: string, observed?: () =
     }
     await tick();
   }
+}
+
+/** Beats a third of the idle window, exactly as a live session does. */
+function beat(peer: Peer): Timer {
+  return setInterval(() => peer.write({ t: "ping" }), 20);
 }
 
 /** Waits for the daemon to close a peer socket; fails with the peer's state, not by hanging. */

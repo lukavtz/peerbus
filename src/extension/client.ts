@@ -1,4 +1,5 @@
 import { PeerBusError } from "../protocol/errors.ts";
+import { IDLE_TIMEOUT_MS } from "../protocol/limits.ts";
 import type { IpcIdentity, RequestFrame } from "../shared/ipc-client.ts";
 import type { AskInFrame, ClientFrame, DaemonFrame, MailItem } from "../shared/ipc.ts";
 
@@ -11,6 +12,8 @@ export interface ReadyInfo {
 export interface IpcLike {
   connect(): Promise<unknown>;
   onFrame(handler: (frame: DaemonFrame) => void): void;
+  /** The socket died after the handshake; optional, so a scripted client need not implement it. */
+  onClose?(handler: () => void): void;
   send(frame: ClientFrame): void;
   request(frame: RequestFrame, timeoutMs: number): Promise<DaemonFrame>;
   close(): void;
@@ -31,6 +34,8 @@ export const OFFLINE = "peerbus daemon is not connected";
 
 const BACKOFF_MS = 250;
 const BACKOFF_MAX_MS = 5_000;
+/** A third of the daemon's idle window, so a lost beat is never the end of the connection. */
+const HEARTBEAT_MS = IDLE_TIMEOUT_MS / 3;
 /** The daemon reports a dropped connection through the requests it was answering. */
 const DROPPED = /closed|socket error|not connected/;
 
@@ -48,6 +53,10 @@ export class PeerBusClient {
   #client: IpcLike | undefined;
   #attempt = 0;
   #closed = false;
+  /** True while the one allowed beat is armed; a second one can never start. */
+  #beating = false;
+  /** Bumped by every drop, so a beat armed for a dead connection is void even if it still fires. */
+  #beatEpoch = 0;
 
   constructor(deps: ClientDeps) {
     this.#deps = deps;
@@ -70,7 +79,8 @@ export class PeerBusClient {
     try {
       return await client.request(frame, timeoutMs);
     } catch (error) {
-      if (isDropped(error)) {
+      // Already dropped by the close hook: one connection is gone, so one retry is enough.
+      if (isDropped(error) && this.#client !== undefined) {
         this.#drop();
         this.#retry();
       }
@@ -99,6 +109,24 @@ export class PeerBusClient {
     this.#drop();
   }
 
+  /**
+   * Arms the single beat for the live connection. `schedule` has no cancel handle, so the armed
+   * callback carries the epoch it was started in: after a drop or a close it is void and neither
+   * sends nor re-arms.
+   */
+  #beat(): void {
+    if (this.#closed || this.#beating) return;
+    this.#beating = true;
+    const epoch = this.#beatEpoch;
+    this.#deps.schedule(() => {
+      if (this.#closed || epoch !== this.#beatEpoch) return;
+      this.#beating = false;
+      this.send({ t: "ping" });
+      // A ping that failed and dropped the connection must not re-arm for the dead one.
+      if (this.#client !== undefined) this.#beat();
+    }, HEARTBEAT_MS);
+  }
+
   async #open(): Promise<void> {
     if (this.#closed) return;
     try {
@@ -109,6 +137,12 @@ export class PeerBusClient {
       }
       const client = this.#deps.create(ready.ipcPath, ready.ipcToken, this.#deps.identity);
       client.onFrame((frame) => this.#route(frame));
+      // A socket that dies after the welcome is a dropped connection, not a silent one.
+      client.onClose?.(() => {
+        if (this.#client !== client) return;
+        this.#drop();
+        this.#retry();
+      });
       try {
         await client.connect();
       } catch (error) {
@@ -120,6 +154,7 @@ export class PeerBusClient {
       this.#client = client;
       this.#attempt = 0;
       for (const frame of this.#pending.splice(0)) this.send(frame);
+      this.#beat();
     } catch (error) {
       this.#deps.log(`peerbus: connect failed: ${codeOf(error)}`);
       this.#retry();
@@ -138,6 +173,8 @@ export class PeerBusClient {
   #drop(): void {
     const client = this.#client;
     this.#client = undefined;
+    this.#beating = false;
+    this.#beatEpoch += 1;
     // An ack for a connection that is gone belongs to no one; the daemon re-queues the envelope.
     this.#pending.length = 0;
     client?.close();

@@ -550,7 +550,8 @@ describe("offline", () => {
     expect(fake.spawned[0]![2]).toBe("serve");
     expect(fake.spawned[0]![1]).toEndWith(join("main.ts"));
     expect(fake.host.notes).toEqual([]);
-    expect(fake.host.timers).toEqual([]);
+    // The one heartbeat of the connected session is the only timer the host holds.
+    expect(fake.host.timers).toHaveLength(1);
   });
 
   test("the extension spawns a daemon when the ready file is stale", async () => {

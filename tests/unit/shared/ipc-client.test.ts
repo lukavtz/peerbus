@@ -298,6 +298,43 @@ describe("IpcClient", () => {
     expect(await settled(missing.connect())).toMatchObject({ code: "internal" });
   });
 
+  test("a socket that dies after the welcome reports the drop and refuses later frames", async () => {
+    const daemon = await fakeDaemon((frame, socket, fake) => {
+      if (frame.t === "hello") fake.send(socket, WELCOME);
+    });
+    const client = new IpcClient(daemon.path, TOKEN, identity());
+    let drops = 0;
+    client.onClose(() => (drops += 1));
+    await client.connect();
+
+    const pending = settled(client.request({ t: "status" }, 5_000));
+    helloSocket(daemon).destroy();
+    // It rejects at once with the dropped-connection error, not by timeout.
+    expect(await pending).toMatchObject({ code: "internal", detail: "ipc connection closed" });
+    expect(drops).toBe(1);
+    expect(() => client.send({ t: "delivered", ids: ["m"] })).toThrow("not connected");
+    expect(await settled(client.request({ t: "status" }, 50))).toMatchObject({ code: "internal", detail: "not connected" });
+    client.close();
+    // A deliberate close is not a drop, and one socket death is reported once.
+    expect(drops).toBe(1);
+  });
+
+  test("a deliberate close reports no drop", async () => {
+    const daemon = await fakeDaemon((frame, socket, fake) => {
+      if (frame.t === "hello") fake.send(socket, WELCOME);
+    });
+    const client = new IpcClient(daemon.path, TOKEN, identity());
+    let drops = 0;
+    client.onClose(() => (drops += 1));
+    await client.connect();
+    // Await the socket's own close event: the wrapper must not mistake a deliberate close for a drop.
+    const { promise: closed, resolve } = Promise.withResolvers<void>();
+    helloSocket(daemon).once("close", () => resolve());
+    client.close();
+    await closed;
+    expect(drops).toBe(0);
+  });
+
   test("an empty token still produces a well-formed hello", async () => {
     const daemon = await fakeDaemon((frame, socket, fake) => {
       if (frame.t === "hello") fake.send(socket, WELCOME);

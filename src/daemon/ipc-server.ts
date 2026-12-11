@@ -370,6 +370,10 @@ export class IpcServer {
       case "consent":
         this.#deps.onConsent(frame.id, frame.allow);
         return true;
+      // Liveness only: it touches no grant, no spool entry and no hand-off, so it cannot
+      // acknowledge anything. The idle timer was reset by the read itself.
+      case "ping":
+        return true;
       case "reply":
         this.#deps.onReply(frame.id, frame.ok, frame.text, frame.code);
         return true;
