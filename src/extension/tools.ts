@@ -67,7 +67,8 @@ export function registerTools(pi: ExtensionAPI, client: ToolClient, nodeOf: (pee
       const outcome = answer.outcome;
       if (outcome === undefined) return fail("internal", "daemon reported no outcome");
       if (outcome === "rejected") return fail(answer.code ?? "internal", "peer rejected the envelope");
-      return ok(outcome, { outcome, to: params.to });
+      // Without an agent the daemon sends an inbox envelope: delivered, but it wakes nobody.
+      return ok(outcome, { outcome, kind: params.agent === undefined ? "inbox" : "say", to: params.to });
     },
   });
 

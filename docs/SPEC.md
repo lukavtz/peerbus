@@ -22,6 +22,12 @@ Three design rules govern everything below.
 | `ask` | `ask` / `ask.reply` / `ask.deny` | Asks the peer's model through a side turn. The peer's session and history are untouched. Requires consent (see Consent). |
 | `inbox` | `inbox` | Not addressed to an agent. Stays in the spool, never wakes anyone. Drained into context with `deliverAs: "nextTurn"` and no `triggerTurn`: append only, no turn starts. |
 
+A `say` request without `agent` — `peerbus send <peer> <text>` with no `--agent`, a raw
+IPC `say` with no `agent`, the `peerbus_say` tool with the parameter omitted — is sent as
+`kind: "inbox"`: the envelope names nobody, so it must never become a wake for a guessed
+recipient. `kind: "say"` still requires `agent` on the wire. The CLI prints and the tool
+reports the resulting `kind`, so an operator sees that it landed without waking anyone.
+
 Tool results are honest: `delivered` (ack received), `duplicate` (ack with `dup: true`),
 `pending` (no ack yet, retries continue), `rejected` (an `error` envelope was received).
 A tool never reports success that did not happen.

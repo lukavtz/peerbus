@@ -50,17 +50,23 @@ function audit(ctx: AskContext, request: AskRequest, decision: string, startedAt
   );
 }
 
+/**
+ * The operator's answer, from a fixed template: the peer id, the node and the limit, never any part
+ * of the question. The daemon's grant is spent by the `consent` frame, so the extension asks the
+ * host itself and runs `runAsk` with `consentRequired: false`.
+ */
+export function consentDialog(ctx: AskContext, request: AskRequest): Promise<boolean> {
+  return ctx.ui.confirm(
+    "PeerBus",
+    `Агент ${request.from} (узел ${request.node}) просит ответить на вопрос вашей моделью, лимит ${request.maxTokens} токенов. Разрешить?`,
+  );
+}
+
 export async function runAsk(ctx: AskContext, request: AskRequest, nowMs: () => number): Promise<AskResult> {
   const startedAt = nowMs();
-  if (request.consentRequired) {
-    const allowed = await ctx.ui.confirm(
-      "PeerBus",
-      `Агент ${request.from} (узел ${request.node}) просит ответить на вопрос вашей моделью, лимит ${request.maxTokens} токенов. Разрешить?`,
-    );
-    if (!allowed) {
-      audit(ctx, request, "refused", startedAt, nowMs);
-      return { ok: false, code: "consent_denied" };
-    }
+  if (request.consentRequired && !(await consentDialog(ctx, request))) {
+    audit(ctx, request, "refused", startedAt, nowMs);
+    return { ok: false, code: "consent_denied" };
   }
   const run = ctx.runEphemeralTurn;
   if (run === undefined) {

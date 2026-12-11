@@ -534,7 +534,8 @@ export async function run(argv: readonly string[], deps: CliDeps): Promise<numbe
           if (command.file !== undefined) say.file = command.file;
           return client.request(say, SAY_TOOL_WAIT_MS + 5_000);
         });
-        deps.out(JSON.stringify(describe(frame)));
+        // Without `--agent` the daemon sends an inbox envelope: delivered, but it wakes nobody.
+        deps.out(JSON.stringify({ ...describe(frame), kind: command.agent === undefined ? "inbox" : "say" }));
         return frame.t === "reply" && frame.ok ? 0 : 1;
       }
       case "ask": {

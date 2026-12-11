@@ -7,7 +7,7 @@ import { resolvePaths, type Paths } from "../daemon/main.ts";
 import { PeerBusError } from "../protocol/errors.ts";
 import { IpcClient, type IpcIdentity } from "../shared/ipc-client.ts";
 import type { AskInFrame, DaemonFrame, MailItem } from "../shared/ipc.ts";
-import { runAsk } from "./ask.ts";
+import { consentDialog, runAsk } from "./ask.ts";
 import { PeerBusClient, codeOf, OFFLINE, type IpcLike, type ReadyInfo } from "./client.ts";
 import { resolveDaemonScript, startDaemon, type SpawnFn } from "./daemon-spawn.ts";
 import { sayPayload } from "./deliver.ts";
@@ -123,16 +123,22 @@ export default function peerbus(pi: ExtensionAPI, overrides: Partial<PeerBusDeps
       consentRequired: frame.consentRequired,
       question: frame.question,
     };
-    runAsk(host, request, deps.nowMs).then(
-      (result) => {
-        if (result.ok) session?.send({ t: "reply", id: frame.id, ok: true, text: result.text });
-        else session?.send({ t: "reply", id: frame.id, ok: false, code: result.code });
-      },
-      (error: unknown) => {
-        deps.log(`peerbus: ask failed: ${codeOf(error)}`);
-        session?.send({ t: "reply", id: frame.id, ok: false, code: "internal" });
-      },
-    );
+    const run = async (): Promise<void> => {
+      // Without a TUI nobody can approve: a remote peer must never spend tokens in such a session.
+      const allowed = !request.consentRequired || (host.mode === "tui" && (await consentDialog(host, request)));
+      // The daemon's grant is spent by this frame, so it goes out before the model turn starts.
+      if (request.consentRequired) session?.send({ t: "consent", id: frame.id, allow: allowed });
+      if (!allowed) return;
+      const result = await runAsk(host, { ...request, consentRequired: false }, deps.nowMs);
+      session?.send(
+        result.ok ? { t: "reply", id: frame.id, ok: true, text: result.text } : { t: "reply", id: frame.id, ok: false, code: result.code },
+      );
+    };
+    run().catch((error: unknown) => {
+      deps.log(`peerbus: ask failed: ${codeOf(error)}`);
+      // A grant the daemon still holds must end refused, or the sender waits for its own timeout.
+      session?.send({ t: "consent", id: frame.id, allow: false });
+    });
   };
 
   const offline = (host: ExtensionContext, line: StatusLine, reason: string): void => {
