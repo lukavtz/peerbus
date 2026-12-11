@@ -310,7 +310,11 @@ describe("IpcClient", () => {
     const pending = settled(client.request({ t: "status" }, 5_000));
     helloSocket(daemon).destroy();
     // It rejects at once with the dropped-connection error, not by timeout.
-    expect(await pending).toMatchObject({ code: "internal", detail: "ipc connection closed" });
+    // Which socket event fires first is platform-dependent (ECONNRESET `error` on Linux, `close` on Windows); the wrapper's DROPPED pattern matches both.
+    expect(await pending).toMatchObject({
+      code: "internal",
+      detail: expect.stringMatching(/^ipc (socket error|connection closed)$/),
+    });
     expect(drops).toBe(1);
     expect(() => client.send({ t: "delivered", ids: ["m"] })).toThrow("not connected");
     expect(await settled(client.request({ t: "status" }, 50))).toMatchObject({ code: "internal", detail: "not connected" });
