@@ -16,6 +16,10 @@ Three design rules govern everything below.
 
 ## Activation
 
+**Requirements.** Bun ≥ 1.4.4 on `PATH`, Tailscale ≥ 1.96, and OMP ≥ 19.4.11, verified
+through 19.5.0: the extension surface used here is identical in both versions
+(`docs/adr/0014-omp-19-5-compatibility.md`). A later OMP is unverified.
+
 PeerBus is off until an operator turns it on. The extension is not in the base
 `omp.extensions` array; it is listed only under `omp.features.mail.extensions` with
 `default: false`, so a linked or installed package registers no tool, no renderer, no

@@ -20,7 +20,10 @@ fetched separately, and the hash is verified before the file is usable.
 
 - Bun ≥ 1.4.4 on `PATH` (the daemon and the extension run on Bun).
 - Tailscale ≥ 1.96, logged in, with both machines on the same tailnet.
-- OMP ≥ 19.4.11.
+- OMP ≥ 19.4.11, verified through 19.5.0. The extension API PeerBus uses (`ExtensionAPI`,
+  `ToolDefinition.execute`, `ExtensionContext`, `EphemeralTurnOptions`, `CustomMessagePayload`,
+  the `omp` manifest block) is byte-identical in both versions, and the whole suite passes
+  against each. See `docs/adr/0014-omp-19-5-compatibility.md`; anything newer is unverified.
 
 ## Install
 
